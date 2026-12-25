@@ -84,6 +84,15 @@ def check_local_path(path):
     return path
 
 
+def layout_path(path):
+    """Windows 先逐段 lstat，拒绝联接、设备名和 ..，再按稳定盘符路径比较。
+    并发首次开卡时，resolve() 可能在探测尚未创建的路径和回溯父目录间遇到新目录，
+    返回的路径会受时序或短文件名影响。POSIX 仍以真实路径检查符号链接。
+    """
+    path = check_local_path(path)
+    return path if os.name == "nt" else path.resolve()
+
+
 def publish_new(temporary, target):
     """临时文件与目标在同目录。Windows 的 rename 已保证目标存在时失败。"""
     if os.name == "nt":
@@ -216,7 +225,7 @@ def _normalize(given, warn_legacy=True):
                "backup_dir": work / "台账/备份", "archive_dir": work / "台账/归档",
                "framework_dir": work / "框架", "development_dir": work / "框架-开发"}
     # 旧目录若通过链接指向根外，也不能借派生路径绕过统一布局。
-    if any(not check_local_path(path).resolve().is_relative_to(work) for path in derived.values()):
+    if any(not layout_path(path).is_relative_to(work) for path in derived.values()):
         raise ValueError("数据路径不能通过符号链接移到根目录外")
     cfg.update({name: str(path) for name, path in derived.items()})
     cfg["opencode_config"] = _path(cfg.get("opencode_config", str(
@@ -242,7 +251,7 @@ def ensure_layout():
     # 根下数据目录不能用符号链接挪出根；检测失败不创建任何布局。
     for name in ("deliver_dir", "cards_dir", "runtime_dir", "control_dir"):
         path = Path(cfg[name])
-        if path != path.resolve():
+        if path != layout_path(path):
             raise ValueError("数据目录不能含符号链接：" + name)
     for name in ("work_dir", "deliver_dir", "cards_dir"):
         Path(cfg[name]).mkdir(parents=True, exist_ok=True)

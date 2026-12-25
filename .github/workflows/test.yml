@@ -9,6 +9,7 @@ jobs:
   macos:
     runs-on: macos-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ['3.9', '3.13']
     steps:
@@ -38,9 +39,13 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: python -I -X utf8 -B tests/test_portable_ledger.py
       - run: python -I -X utf8 -B tests/test_portable_board.py
+        if: ${{ !cancelled() }}
       - run: python -I -X utf8 -B tests/test_local_api.py --loopback
+        if: ${{ !cancelled() }}
       - run: python -I -X utf8 -B tests/test_local_cli.py --loopback
+        if: ${{ !cancelled() }}
       - name: Windows command entry and isolated data folder
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $env:FRCLYO_HOME = Join-Path $env:RUNNER_TEMP 'friclyo 测试'

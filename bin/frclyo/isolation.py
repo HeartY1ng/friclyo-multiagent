@@ -24,8 +24,13 @@ def inject_task(source, destination):
 
 def validate_run(root, run):
     """本轮必须是交付下的真实子目录，不允许符号链接把写口引到其他位置。"""
-    root, run = Path(root).resolve(), Path(run).absolute()
-    if run != run.resolve() or not run.is_relative_to(root / '交付') or len(run.relative_to(root / '交付').parts) != 2:
+    root, run = Path(root), Path(run).absolute()
+    if os.name == 'nt':
+        from .config import layout_path
+        root, target = layout_path(root), layout_path(run)
+    else:
+        root, target = root.resolve(), run.resolve()
+    if run != target or not run.is_relative_to(root / '交付') or len(run.relative_to(root / '交付').parts) != 2:
         raise ValueError('本轮目录必须是根目录交付下的真实任务/轮次目录')
 
 
