@@ -157,6 +157,22 @@ class PortableBoard(unittest.TestCase):
             with self.assertRaises(ValueError):
                 candidate.file_key(parent, "../secret", 10)
 
+    def test_same_length_replacement_invalidates_read_key(self):
+        path = self.folder / "记录.json"
+        path.write_bytes(b'[1]')
+        stamp = path.stat().st_mtime_ns
+        with candidate.directory(self.folder) as parent:
+            key = candidate.file_key(parent, path.name, 10)
+            self.assertEqual(candidate.read_fixed(parent, path.name, key, 10), b'[1]')
+            replacement = self.folder / "replacement"
+            replacement.write_bytes(b'[2]')
+            os.utime(replacement, ns=(stamp, stamp))
+            os.replace(replacement, path)
+            with self.assertRaises(ValueError):
+                candidate.read_fixed(parent, path.name, key, 10)
+            current = candidate.file_key(parent, path.name, 10)
+            self.assertEqual(candidate.read_fixed(parent, path.name, current, 10), b'[2]')
+
     def test_no_invasive_windows_pid_query(self):
         with patch.object(candidate, "os", SimpleNamespace(name="nt")):
             self.assertIsNone(candidate.proc_alive(123, TASK, "r1", "local"))

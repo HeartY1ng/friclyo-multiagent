@@ -84,6 +84,8 @@ def stat_entry(fd, name):
 
 def file_key(fd, name, limit, optional=False):
     try:
+        if os.name == "nt":
+            return signature(_windows_reader.file_stat(fd, name), limit)
         return signature(stat_entry(fd, name), limit)
     except FileNotFoundError:
         if optional:

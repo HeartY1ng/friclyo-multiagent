@@ -45,9 +45,9 @@ def local_path(path):
     return path
 
 
-def _handle(path, folder):
+def _handle(path, folder, *, metadata=False):
     # 不跟随最后一段重解析点。父目录由调用者持有，目录类型以句柄的实际属性为准。
-    handle = _open(str(path), _READ_ATTRS if folder else _GENERIC_READ, _SHARE_READ_WRITE,
+    handle = _open(str(path), _READ_ATTRS if folder or metadata else _GENERIC_READ, _SHARE_READ_WRITE,
                    None, _OPEN_EXISTING, _OPEN_REPARSE | _BACKUP_SEMANTICS, None)
     if handle == _INVALID:
         raise ctypes.WinError(ctypes.get_last_error())
@@ -98,8 +98,18 @@ def stat_entry(parent, name):
     return entry
 
 
-def read_fd(parent, name):
-    handle = _handle(parent / single_name(name), False)
+def file_stat(parent, name):
+    # lstat 与 fstat 在不同版本 Python / NTFS 上的字段来源可能不同。
+    # 两次比对统一走句柄，对结果文件仅申请 FILE_READ_ATTRIBUTES 权限。
+    fd = read_fd(parent, name, metadata=True)
+    try:
+        return os.fstat(fd)
+    finally:
+        os.close(fd)
+
+
+def read_fd(parent, name, *, metadata=False):
+    handle = _handle(parent / single_name(name), False, metadata=metadata)
     try:
         return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
     except BaseException:
