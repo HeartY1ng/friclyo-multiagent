@@ -145,6 +145,15 @@ raise SystemExit(value)
                     self.assertIn('仍复现 0', out)
                 self.assertIn((source / 'status').read_text(), ('0', '1'))
 
+    def test_profile_receives_data_root_before_launch(self):
+        self.script('test_ok.py', 'pass')
+        with mock.patch.object(repro, 'sandbox_profile', wraps=repro.sandbox_profile) as profile:
+            code, out, err = self.invoke()
+        self.assertEqual(code, 0, out + err)
+        profile.assert_called_once()
+        self.assertEqual(profile.call_args.args[1], self.root)
+        self.assertIn(str(self.root), self.launches[0][2])
+
     def test_delivery_exit_one_is_still_reproduced(self):
         self.script('test_remaining.py', 'raise SystemExit(1)')
         code, out, err = self.invoke('--框架', '交付')
@@ -174,9 +183,9 @@ assert Path(__file__).is_relative_to(Path.cwd())
 print('direct test completed')
 ''')
         for flag in ('--不套沙箱', '--no-sandbox'):
-            code, out, err = self.invoke(flag, platform='linux')
+            code, out, err = self.invoke(flag, '--我已审阅测试代码', platform='linux')
             self.assertEqual(code, 0, out + err)
-            self.assertIn('测试代码将直接在本机运行', out)
+            self.assertIn('测试代码将以你的权限运行、可读你的文件、可联网', err)
             self.assertIn('exit=0\t没复现', out)
             self.assertEqual(self.launches[-1][:2], [sys.executable, '-B'])
             self.assertEqual(list(self.tmp.iterdir()), [])
@@ -186,7 +195,7 @@ print('direct test completed')
             self.assertIn('direct test completed',
                           (result.parent / row['attempts'][0]['log']).read_text())
 
-    def test_nested_signature_only_overrides_failed_exits(self):
+    def test_nested_and_access_denial_signatures(self):
         log = self.base / 'diagnostic.log'
         for text, nested in [('sandbox_apply: Operation not permitted\n', True),
                              ('sandbox-exec: sandbox_apply: Operation not permitted\n', True),
@@ -197,6 +206,9 @@ print('direct test completed')
             for code in (0, 1, 2):
                 expected = ('环境受限：沙箱不能嵌套' if nested and code != 0 else
                             {0: '没复现', 1: '复现', 2: '测试本身出错'}[code])
+                if 'PermissionError' in text or 'Operation not permitted' in text:
+                    if not (nested and code != 0):
+                        expected = '环境受限：访问被拒绝'
                 with self.subTest(text=text, code=code):
                     result = dict(exit_code=code, timed_out=False, launch_error='')
                     self.assertEqual(repro.verdict(result, repro.inspect_output(log))[0], expected)
@@ -229,7 +241,7 @@ class SelectionBoundaryTests(Fixture):
 
     def test_run_metadata_records_selected_tree_and_actual_mode(self):
         self.script('test_ok.py', 'pass')
-        for extra, sandbox in (((), True), (('--no-sandbox',), False)):
+        for extra, sandbox in (((), True), (('--no-sandbox', '--i-have-reviewed-test-code'), False)):
             before = set(self.results())
             code, out, err = self.invoke('--框架', '交付', *extra)
             self.assertEqual(code, 0, out + err)
@@ -237,6 +249,7 @@ class SelectionBoundaryTests(Fixture):
             meta = json.loads((result.parent / 'run.json').read_text())
             self.assertEqual(meta['framework_source'], str(self.run / '交付/框架'))
             self.assertEqual(meta['sandbox'], sandbox)
+            self.assertEqual(meta['reviewed_tests'], not sandbox)
             self.assertEqual(meta['expectation'], '修复版应全部没复现')
             self.assertEqual((result.parent / 'sandbox.sb').exists(), sandbox)
 
@@ -250,7 +263,7 @@ print('retried')
         self.script('test_b_sleep.py', 'import time\ntime.sleep(10)')
         self.script('test_c_ok.py', 'print("next")')
         with mock.patch.object(repro, 'TIMEOUT', 0.4):
-            code, out, err = self.invoke('--不套沙箱')
+            code, out, err = self.invoke('--不套沙箱', '--我已审阅测试代码')
         self.assertEqual(code, 1, out + err)
         rows = json.loads(self.results()[0].read_text())
         self.assertEqual(len(rows[0]['attempts']), 2)

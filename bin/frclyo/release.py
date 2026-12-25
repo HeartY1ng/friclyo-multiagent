@@ -21,7 +21,8 @@ import uuid
 from . import changelog, config
 
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
-WORKER = re.compile(r'(?:codex|opencode)-worker\.sh(?:\s|$)')
+# 引用扫描包含 agy，避免清理正在被新工人使用的版本。
+WORKER = re.compile(r'(?:codex|opencode|agy)-worker\.sh(?:\s|$)')
 
 
 class ReleaseError(ValueError):
@@ -342,7 +343,8 @@ def unpack(repo, commit, destination):
                 with archive.extractfile(member) as source, path.open('xb') as target:
                     shutil.copyfileobj(source, target)
                 path.chmod(0o755 if member.mode & 0o111 else 0o644)
-    for relative in ('bin/aw', 'board/board.py', 'bin/codex-worker.sh', 'bin/opencode-worker.sh'):
+    # 新发布包必须有三种工人入口，缺 agy 时不能发布半套功能。
+    for relative in ('bin/aw', 'board/board.py', 'bin/codex-worker.sh', 'bin/opencode-worker.sh', 'bin/agy-worker.sh'):
         if not (destination / relative).is_file():
             raise ReleaseError('提交缺少框架入口：' + relative)
 
@@ -445,7 +447,8 @@ def prepare(root, repo, commit, verify=False, paid=False):
                    published_at=existing.get('published_at'),
                    accepted=True, leases=all('frclyo.release import pin_worker' in
                        (destination / 'bin' / (worker + '-worker.sh')).read_text()
-                       for worker in ('codex', 'opencode')), acceptance='paid' if paid else ('verify' if verify else 'migration')))
+                       # 三个入口都持版本锁，才标记该版本支持工人租约。
+                       for worker in ('codex', 'opencode', 'agy')), acceptance='paid' if paid else ('verify' if verify else 'migration')))
         return destination
     finally:
         if stage.exists():
@@ -750,7 +753,8 @@ def worker_usage(root):
         item = read_json(path)
         pid = item.get('pid')
         if (type(pid) is not int or pid <= 0 or not COMMIT.fullmatch(item.get('version', ''))
-                or item.get('worker') not in ('codex', 'opencode')):
+                # agy 使用相同登记格式，读看板时不能把它误报为损坏记录。
+                or item.get('worker') not in ('codex', 'opencode', 'agy')):
             raise ReleaseError('工人使用记录格式不正确')
         if pid not in identities:
             try:

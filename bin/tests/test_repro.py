@@ -38,6 +38,7 @@ class ReproTests(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.launches = []
+        self.processes = []
         self.popen = subprocess.Popen
 
     def script(self, name, body):
@@ -55,7 +56,9 @@ class ReproTests(unittest.TestCase):
         self.assertIn('(deny file-write*', command[2])
         self.assertEqual(command[3:5], [sys.executable, '-B'])
         self.launches.append((command, kwargs))
-        return self.popen(command[3:], **kwargs)
+        process = self.popen(command[3:], **kwargs)
+        self.processes.append(process)
+        return process
 
     def invoke(self, args=None, launch=None):
         # 不运行真实 sandbox-exec；平台与启动器均在此明确替换。
@@ -63,9 +66,20 @@ class ReproTests(unittest.TestCase):
         original = Path.is_file
         def is_file(path):
             return True if str(path) == repro.SANDBOX else original(path)
+        def snapshot(command, **kwargs):
+            # 本文件合成脚本均为单进程；不访问宿主 ps，不声称内核回收验证。
+            self.assertEqual(command[:2], ['/bin/ps', '-axo'])
+            active = [p for p in self.processes if p.poll() is None]
+            if command[2] == 'pgid=,stat=':
+                rows = ['1 S'] + ['%d S' % p.pid for p in active]
+            else:
+                rows = ['1 0 1 S fixture-init'] + [
+                    '%d %d %d S fixture-start' % (p.pid, os.getpid(), p.pid) for p in active]
+            return subprocess.CompletedProcess(command, 0, '\n'.join(rows))
         with mock.patch.object(repro.sys, 'platform', 'darwin'), \
                 mock.patch.object(Path, 'is_file', is_file), \
                 mock.patch.object(repro.subprocess, 'Popen', side_effect=launch or self.fake_sandbox), \
+                mock.patch.object(repro.execution.subprocess, 'run', side_effect=snapshot), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = repro.main(args or ['TEST-repro', 'r1'])
         return code, out.getvalue(), err.getvalue()
@@ -96,7 +110,8 @@ print('layout verified')
         before = self.digest()
         with mock.patch.dict(os.environ, {'FAKE_API_KEY': 'test-only', 'PYTHONPATH': '/unused'}):
             code, out, err = self.invoke()
-        self.assertEqual((code, err), (0, ''))
+        # 退出码仍为零，stderr 只多出原版结果解释。
+        self.assertEqual((code, err), (0, '原版记录：1 项没复现。请核对没复现的用例能否触发原问题。收集完成不等于通过。\n'))
         self.assertIn('exit=0\t没复现', out)
         self.assertEqual(before, self.digest())
         self.assertEqual(list(self.tmp.iterdir()), [])
@@ -290,7 +305,7 @@ assert False, 'legacy reproduced'
                 (b'FAIL: first\nERROR: setup\nFAILED (failures=1, errors=1)\n', '复现'),
                 (b'sandbox-exec: sandbox_apply: Operation not permitted\n', '环境受限：沙箱不能嵌套'),
                 (b'\xff\nAssertionError: wrong\n', '复现'),
-                (b'PermissionError: denied\n', '复现')):
+                (b'PermissionError: denied\n', '环境受限：访问被拒绝')):
             log.write_bytes(output)
             decision, _ = repro.verdict({'exit_code': 1, 'timed_out': False, 'launch_error': ''}, repro.inspect_output(log))
             self.assertEqual(decision, expected)

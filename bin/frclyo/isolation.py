@@ -7,9 +7,9 @@ import shutil
 import sys
 from pathlib import Path
 
-# 保留原始密钥目录列表；显式 CODEX_HOME 和旧凭据路径另外加入。
+# .gemini 也含登录和会话；加入现有两家禁读名单，显式凭据路径另加。
 SECRET_NAMES = ('.hermes', '.frclyo', '.codex', '.claude', '.ssh', '.gnupg',
-                '.config', '.aws', '.docker', '.netrc', '.local/share/opencode', 'Library/Keychains')
+                '.gemini', '.config', '.aws', '.docker', '.netrc', '.local/share/opencode', 'Library/Keychains')
 
 
 def inject_task(source, destination):
@@ -150,6 +150,29 @@ def secret_paths(home, sensitive):
     paths = [os.path.join(home, name) for name in SECRET_NAMES] + list(sensitive)
     paths.append(os.environ.get('CODEX_HOME') or os.path.join(home, '.codex'))
     return sorted({canonical(path) for path in paths})
+
+
+def agy_settings(root, run, sensitive=(), home=None):
+    """只生成会话 deny：尽量挡文件工具，不能保证阻止命令读取本机文件。"""
+    validate_run(root, run)
+    root, run = Path(root).resolve(), Path(run).absolute()
+    home = str(Path.home()) if home is None else home
+    # 样本未证明 deny 支持子目录例外，因此不拒绝整个数据根；逐层列兄弟节点。
+    # 不读取文件内容，也不跟随链接；新建的其他轮路径不在这份启动时快照里。
+    writes = {root / '账本.jsonl', root / '配置', root / '运行时', root / '控制'}
+    branch = root
+    for part in run.relative_to(root).parts:
+        if branch.exists():
+            writes.update(child for child in branch.iterdir() if child.name != part)
+        branch = branch / part
+    reads = set(secret_paths(home, sensitive))
+    reads.update(str(root / name) for name in ('配置', '账本.jsonl', '运行时/控制'))
+    deny = []
+    for action, paths in (('write_file', writes), ('read_file', reads), ('view_file', reads)):
+        for path in sorted(map(str, paths)):
+            # 同时列节点与其子树；规则不是内核边界，不为其宣称额外安全保证。
+            deny.extend((f'{action}({path})', f'{action}({path}/**)'))
+    return {'permissions': {'deny': deny, 'allow': [], 'ask': []}}
 
 
 def check_exceptions(exceptions, secrets):

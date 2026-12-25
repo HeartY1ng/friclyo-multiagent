@@ -23,6 +23,8 @@ for v in "$TASK_ID" "$RUN_ID"; do
   [[ "$v" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "编号只能含字母、数字、-、_：$v" >&2; exit 2; }
 done
 [[ "$TIMEOUT_SEC" =~ ^[1-9][0-9]*$ ]] || { echo "超时秒数必须是正整数：$TIMEOUT_SEC" >&2; exit 2; }
+export OPENCODE_WORKER_STEPS="${OPENCODE_WORKER_STEPS:-40}"
+[[ "$OPENCODE_WORKER_STEPS" =~ ^[1-9][0-9]*$ ]] || { echo "步数必须为正整数" >&2; exit 2; }
 [[ "$MODEL" =~ ^[a-z0-9-]+/[A-Za-z0-9._-]+$ ]] || { echo "模型格式应为 家/模型：$MODEL" >&2; exit 2; }
 [[ -z "$VARIANT" || "$VARIANT" =~ ^[a-z]+$ ]] || { echo "变体格式不对：$VARIANT" >&2; exit 2; }
 [ -f "$TASK_FILE" ] || { echo "找不到任务说明文件：$TASK_FILE" >&2; exit 2; }
@@ -45,6 +47,7 @@ MODELS_PATH=$(field snapshot) || exit 2
 API_TARGET=$(field target) || exit 2
 ACTUAL_MODEL=$(field model) || exit 2
 CONFIG_CONTENT=$(field content) || exit 2
+CONFIG_CONTENT=$(host_exec steps-config "$CONFIG_CONTENT") || exit 2
 SENSITIVE=$(field sensitive) || exit 2
 PROTECTED=$(field protected) || exit 2
 OC_BIN=$(command -v opencode) || { echo "找不到 opencode，请先安装并加入 PATH" >&2; exit 2; }

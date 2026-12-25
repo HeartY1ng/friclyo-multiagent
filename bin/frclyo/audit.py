@@ -105,7 +105,7 @@ def _check_paths(paths):
             children.setdefault(parent, []).append(key)
     targets = {key: (c["标题"], c["时间"]) for key, c in cards.items()
                if c["状态"] == "完成" and c["结论"] == "通过"}
-    lines, problems = list(warnings), []
+    lines, problems, waived_cards = list(warnings), [], {}
     for key, (title, _stamp) in sorted(targets.items(), key=lambda kv: kv[1][1]):
         try:
             rounds = delivery_rounds(paths.deliver, key)
@@ -138,6 +138,7 @@ def _check_paths(paths):
                 return "共 %d 轮，其中 %d 轮有问题：%s%s" % (
                     len(rounds), len(items), "、".join(items[:5]), "等" if len(items) > 5 else "")
             for reason, items in exempted.items():
+                waived_cards[key] = None
                 lines.append("⚠️ 回执例外已说明：%s（%s「%s」；%s）" %
                              (reason, key, title, summary(items)))
             if failures:
@@ -150,28 +151,29 @@ def _check_paths(paths):
         except (LedgerError, OSError, ValueError, UnicodeError) as exc:
             reason = _receipt_exception(cards[key], exceptions) if isinstance(exc, ReceiptEvidenceError) else ""
             if reason:
+                waived_cards[key] = None
                 lines.append("⚠️ 回执例外已说明：%s（%s「%s」；%s）" % (reason, key, title, exc))
             else:
                 lines.append("❌ %s「%s」：%s" % (key, title, exc))
                 problems.append(lines[-1])
         else:
             lines.append("✅ %s「%s」：%s" % (key, title, success))
-    return lines, problems, len(targets)
+    return lines, problems, len(targets), list(waived_cards)
 
 
 
 def audit(paths):
     """保留账本 CLI 原报告接口，公共结构化结果由 check 提供。"""
-    lines, problems, count = _check_paths(paths)
+    lines, problems, count, _waived_cards = _check_paths(paths)
     lines.append("已核对完成卡 %d 张，问题 %d 个" % (count, len(problems)))
     return lines, len(problems)
 
 
 def check():
     """只读日审；损坏的配置或账本作为问题返回，不能伪装成健康。"""
-    report = {"时间": time.time(), "核对卡数": 0, "问题": [], "提醒": []}
+    report = {"时间": time.time(), "核对卡数": 0, "问题": [], "提醒": [], "豁免卡": []}
     try:
-        lines, report["问题"], report["核对卡数"] = _check_paths(Paths())
+        lines, report["问题"], report["核对卡数"], report["豁免卡"] = _check_paths(Paths())
         report["提醒"] = [line for line in lines if line.startswith("⚠️")]
     except (LedgerError, OSError, ValueError, UnicodeError) as exc:
         report["问题"] = ["自述与证据核对失败：%s" % exc]

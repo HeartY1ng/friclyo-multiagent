@@ -90,6 +90,8 @@ if plan.get('delay'): time.sleep(plan['delay'])
 def emit(event): print(json.dumps(event, ensure_ascii=False), flush=True)
 if plan.get('large'):
     # 单条完整合法事件，共约 8 MiB；不通过超限制造预期失败。
+    # OpenCode 的工具事件必须落在某个步骤里（B167 起框架会校验），所以先发步骤开始；后面就不再重复发。
+    if name != 'codex': emit({'type':'step_start'})
     output = 'tool output line\n' * (512*1024)
     emit({'type':'tool_use','part':{'tool':'bash','state':{'status':'completed',
           'input':{'command':'offline generated output'},'output':output}}})
@@ -105,8 +107,10 @@ if name == 'codex':
     emit({'type':'thread.started','thread_id':'offline-thread'})
     emit({'type':'turn.completed','usage':{'input_tokens':30,'output_tokens':20}})
 else:
+    # 大输出分支已经发过步骤开始，正文和它属于同一步
+    if not plan.get('large'): emit({'type':'step_start'})
     emit({'type':'text','part':{'text':result}})
-    emit({'type':'step_finish','part':{'tokens':{'input':30,'output':20,
+    emit({'type':'step_finish','part':{'reason':'stop','tokens':{'input':30,'output':20,
           'cache':{'read':5,'write':2}},'cost':0.001}})
 '''
 
@@ -299,7 +303,7 @@ else:
         self.board.refresh_health('balances')
 
     def new(self, title):
-        p = self.run('ledger','开卡','--项目','offline-day','--标题',title,'--来源','CL','--派活人','offline-Ray')
+        p = self.run('ledger','开卡','--项目','offline-day','--标题',title,'--来源','CL','--派活人','offline-reviewer')
         if p.returncode: raise RuntimeError(p.stderr)
         return p.stdout.strip()
 

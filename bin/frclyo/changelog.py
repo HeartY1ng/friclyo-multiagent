@@ -1,11 +1,11 @@
-"""改动台账：独立 flock 覆盖读号与追加，进程退出自动释放锁。"""
+"""改动台账：独立文件锁覆盖读号与追加，进程退出自动释放锁。"""
 import argparse
-import fcntl
 import os
 from pathlib import Path
 import re
 
 from . import config
+from .portable_lock import locked
 
 
 def append(change, undo):
@@ -13,13 +13,13 @@ def append(change, undo):
     for value in (change, undo):
         if '|' in value or any(c in value for c in '\r\n\v\f\x85\u2028\u2029'):
             raise ValueError('改动和撤销不能含 | 或换行')
-    path = config.root_dir() / '台账' / '改动台账.md'
+    path = config.check_local_path(config.root_dir() / '台账' / '改动台账.md')
     path.parent.mkdir(parents=True, exist_ok=True)
     # 与 ledger.guard 相同的系统文件锁；独立锁名，不锁其他账本。
-    with (path.parent / '.改动台账.lock').open('a+b') as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        try:
-            with path.open('a+', encoding='utf-8') as stream:
+    gate = config.check_local_path(path.parent / '.改动台账.lock')
+    with gate.open('a+b') as lock:
+        with locked(lock):
+            with path.open('a+', encoding='utf-8', newline='\n') as stream:
                 stream.seek(0)
                 content = stream.read()
                 numbers = []
@@ -41,8 +41,6 @@ def append(change, undo):
                 stream.flush()
                 os.fsync(stream.fileno())
                 return number
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 def main(args=None):
@@ -54,7 +52,7 @@ def main(args=None):
     options = parser.parse_args(args)
     try:
         number = append(options.change, options.undo)
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         parser.error(str(exc))
     print(number)
     return 0

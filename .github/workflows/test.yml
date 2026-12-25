@@ -1,6 +1,7 @@
 name: offline-tests
 on:
   push:
+    branches: ['**']
   pull_request:
 permissions:
   contents: read
@@ -21,3 +22,34 @@ jobs:
           FRCLYO_LAUNCHD_DRY_RUN: '1'
           PYTHONDONTWRITEBYTECODE: '1'
         run: python3 -B tests/run_all.py
+      - run: python3 -I -X utf8 -B tests/test_local_cli.py --loopback
+      - run: python3 -I -X utf8 -B tests/test_local_api.py --loopback
+      - run: python3 -B -m unittest discover -s board/taskboard
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -I -X utf8 -B tests/test_portable_ledger.py
+      - run: python -I -X utf8 -B tests/test_portable_board.py
+      - run: python -I -X utf8 -B tests/test_local_api.py --loopback
+      - run: python -I -X utf8 -B tests/test_local_cli.py --loopback
+      - name: Windows command entry and isolated data folder
+        shell: pwsh
+        run: |
+          $env:FRCLYO_HOME = Join-Path $env:RUNNER_TEMP 'friclyo 测试'
+          .\aw.cmd --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\aw.cmd init
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\aw.cmd ledger new --source ZZ --project demo --title '中文 空格'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\aw.cmd handoff --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\aw.cmd doctor

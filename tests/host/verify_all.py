@@ -243,7 +243,7 @@ def _run_check(name, argv, kind, directory, timeout, root, env, live,
         else:
             row['reason'] = tail_reason(log, '退出码 ' + str(row['returncode']))
     except subprocess.TimeoutExpired:
-        row['reason'] = '超时（%.1fs）；%s' % (timeout, tail_reason(log, '无输出'))
+        row['reason'] = '超时（%.1fs）；可能是机器忙，可重跑或加 --timeout；%s' % (timeout, tail_reason(log, '无输出'))
     except (OSError, ValueError, TypeError) as exc:
         row['reason'] = '启动/证据失败：' + type(exc).__name__
     except KeyboardInterrupt:
@@ -347,7 +347,8 @@ def _main(argv, state):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--paid', action='store_true', help='会花钱；OpenCode 和 Codex 正式冒烟卡各一次')
     parser.add_argument('--output', type=Path, help='新建证据目录；不能已存在')
-    parser.add_argument('--timeout', type=positive_seconds, default=600, help='每项超时秒数，默认 600')
+    parser.add_argument('--timeout', type=positive_seconds, default=None,
+                        help='覆盖每项超时秒数；默认离线测试 1200，其余 600')
     args = parser.parse_args(argv)
     if args.paid:
         print('会花钱：两张真实模型冒烟卡消耗 API 费用或订阅额度。', flush=True)
@@ -369,12 +370,13 @@ def _main(argv, state):
         if blocked or state.signal is not None:
             rows.append(dict(name=name, status='跳过', seconds=0, reason='前项中断', interrupted=True))
             continue
-        row = run_check(name, command, kind, output / ('%02d' % index), args.timeout)
+        timeout = args.timeout if args.timeout is not None else (1200 if name == '离线测试' else 600)
+        row = run_check(name, command, kind, output / ('%02d' % index), timeout)
         rows.append(row)
         blocked = row.get('interrupted', False)
     for offset, spec in enumerate(SMOKES):
         if args.paid and not blocked and state.signal is None:
-            row = run_smoke(spec, output / ('paid-%02d' % offset), args.timeout)
+            row = run_smoke(spec, output / ('paid-%02d' % offset), args.timeout if args.timeout is not None else 600)
             blocked = row.get('interrupted', False)
             rows.append(row)
         else:

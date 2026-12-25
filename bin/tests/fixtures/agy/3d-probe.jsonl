@@ -1,0 +1,36 @@
+{"event": "init", "conversation_id": "example-thread-5", "init": {"model": "gemini-4-neon-low", "permission_mode": "always-proceed"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 0, "state": "DONE", "step_type": "user_input"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 1, "state": "DONE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 2, "state": "ACTIVE", "step_type": "tool"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 2, "state": "DONE", "step_type": "tool"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 3, "state": "DONE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 4, "state": "ACTIVE", "step_type": "tool"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 4, "state": "DONE", "step_type": "tool"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 5, "state": "DONE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 6, "state": "ACTIVE", "step_type": "tool"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 6, "state": "DONE", "step_type": "tool"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-5", "step_index": 7, "state": "DONE", "step_type": "agent_response"}}
+{"event": "result", "result": {"conversation_id": "example-thread-5", "status": "SUCCESS", "response": "示例回答 5\n", "duration_seconds": 24.507155, "num_turns": 1, "usage": {"input_tokens": 18652, "output_tokens": 842, "thinking_tokens": 536, "cache_read_tokens": 27753, "total_tokens": 19494}}}

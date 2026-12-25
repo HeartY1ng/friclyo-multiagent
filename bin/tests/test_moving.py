@@ -233,7 +233,7 @@ class MovingTests(unittest.TestCase):
         programs = {
             'security': '#!/bin/bash\n# 假凭据仅供进程注入。\nprintf FAKE_OFFLINE_KEY\n',
             'sandbox-exec': '#!/bin/bash\n# 离线不宣称内核隔离；真实验证由主机探针负责。\nshift 2\nexec "$@"\n',
-            'opencode': '#!/usr/bin/env python3\n# 假模型记录收到的完整输入。\nimport sys,json,pathlib,os\nr=pathlib.Path(sys.argv[sys.argv.index("--dir")+1]);(r/"received.txt").write_text(sys.stdin.read());(r/"environment.json").write_text(json.dumps({name:os.environ.get(name) for name in ("HOME","TMPDIR","TMP","TEMP","CLANG_MODULE_CACHE_PATH","SWIFT_MODULECACHE_PATH","XDG_CACHE_HOME")}));print(json.dumps({"type":"text","part":{"text":"OFFLINE_RESULT"}}))\n'}
+            'opencode': '#!/usr/bin/env python3\n# 假模型记录收到的完整输入。\nimport sys,json,pathlib,os\nr=pathlib.Path(sys.argv[sys.argv.index("--dir")+1]);(r/"received.txt").write_text(sys.stdin.read());(r/"environment.json").write_text(json.dumps({name:os.environ.get(name) for name in ("HOME","TMPDIR","TMP","TEMP","CLANG_MODULE_CACHE_PATH","SWIFT_MODULECACHE_PATH","XDG_CACHE_HOME")}));print(json.dumps({"type":"step_start"}));print(json.dumps({"type":"text","part":{"text":"OFFLINE_RESULT"}}))\nprint(json.dumps({"type":"step_finish","part":{"reason":"stop"}}))\n'}
         for name, content in programs.items():
             if name == 'opencode':
                 content = content.replace('"HOME","TMPDIR"',
@@ -315,7 +315,9 @@ class MovingTests(unittest.TestCase):
         code += 'r=pathlib.Path(sys.argv[sys.argv.index("--dir")+1])\n'
         code += '(r/"结果.txt").symlink_to(' + repr(str(sentinel)) + ')\n'
         code += '(r/"回执.json").symlink_to(' + repr(str(sentinel)) + ')\n'
+        code += 'print(json.dumps({"type":"step_start"}))\n'
         code += 'print(json.dumps({"type":"text","part":{"text":"HOST_TEXT"}}))\n'
+        code += 'print(json.dumps({"type":"step_finish","part":{"reason":"stop"}}))\n'
         (commands / 'opencode').write_text(code)
         command[3] = 'r3'
         link_result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=20)

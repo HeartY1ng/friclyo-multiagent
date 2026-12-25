@@ -144,7 +144,8 @@ if settings.get('verify_mutation'):
     (pathlib.Path.cwd() / 'version.txt').write_text('modified during verification')
 sys.exit(settings.get('verify_rc', 0))
 ''')
-        for worker in ('codex', 'opencode'):
+        # 假归档也提供新增入口，继续验证完整发布包而非绕过清单校验。
+        for worker in ('codex', 'opencode', 'agy'):
             path = tree / 'bin' / (worker + '-worker.sh')
             path.write_text(SLEEPER.replace('WORKER', worker))
             path.chmod(0o755)

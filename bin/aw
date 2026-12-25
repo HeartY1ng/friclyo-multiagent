@@ -2,12 +2,12 @@
 """:"
 # bash 3.2 与 Python 共用入口；保留 stdin 给确认和隐藏密钥输入。
 command -v python3 >/dev/null 2>&1 || { echo '❌ 需要 Python 3.9 或以上版本' >&2; exit 1; }
+case "$1" in 接手|handoff) exec python3 -I -B "$0" "$@" ;; esac
 exec python3 "$0" "$@"
 ":"""
 # 所有配置读取只走运行时公共库；本文件不解析 config.json。
 import concurrent.futures
 import contextlib
-import fcntl
 import functools
 import errno
 import hashlib
@@ -32,6 +32,8 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 HOME = Path.home()
+if __name__ == '__main__' and sys.argv[1:2] in (['接手'], ['handoff']):
+    sys.dont_write_bytecode = True  # 兼顾直接用 python3 调用本文件。
 sys.path.insert(0, str(ROOT / 'bin'))
 from frclyo import config as config_runtime
 # 状态路径按需校验，导入和帮助不接触数据根。
@@ -129,6 +131,7 @@ def capture(argv, timeout=15, **kwargs):
 
 def append_json(path, row):
     """追加时加文件锁并落盘；记录里只能放路径、动作及非敏感元数据。"""
+    import fcntl  # 仅 macOS 安装登记需要。
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, 'a', encoding='utf-8') as stream:
@@ -228,6 +231,19 @@ def tools_report():
         print(('✅ Codex 已登录' if ok else '❌ Codex 未登录或登录检查失败；请自行运行 codex login'))
         if not ok:
             found.pop('codex', None)
+    # agy 探测只查版本和模型清单；列模型成功不等于已验证登录或任务能力。
+    agy_models = runtime('models')
+    if agy_models.agy_path():
+        version = agy_models.cli_version('agy')
+        print(('✅ ' if version != 'unknown' else '⚠️ ') + 'agy：' + version)
+        try:
+            catalog = agy_models.agy_catalog()
+            found['agy'] = version
+            print('✅ agy 可列模型：%d 个（登录与执行待真实冒烟确认）' % len(catalog))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            print('⚠️ agy 无法列模型；请核对安装、登录和 agy.path')
+    else:
+        print('⚠️ agy 未安装；可配置 agy.path 或使用 ~/.gemini/bin/agy')
     return found
 
 
@@ -299,7 +315,7 @@ def board(args):
     return capture(['open', url]).returncode
 
 
-def model_inventory():
+def model_inventory(include_agy=False):
     """公共库列候选，CLI 为每个模型选择一个默认档位；真实可用性由 live 验证。"""
     try:
         candidates = runtime('models').discover()
@@ -307,6 +323,9 @@ def model_inventory():
         raise UserError('模型发现失败；请检查本机缓存和工人白名单配置') from exc
     pool = []
     for row in candidates:
+        # agy 只允许显式 run/派活；演示、校准和自动挑选沿用原工人池。
+        if row['worker'] == 'agy' and not include_agy:
+            continue
         if not row['key_ok']:
             continue
         levels = [level for level in row['levels'] if level != 'ultra']
@@ -474,7 +493,14 @@ def install(args):
             record('skip', name='launchd', reason='已经运行')
     else:
         record('skip', name='launchd', reason='用户选择否')
-    print('安装步骤结束。下一步：\n  aw key add deepseek\n  aw demo')
+    # 只说明演示条件，不在安装结束时探测或选择工人。
+    print('安装步骤结束。并行演示满足一种组合即可：\n'
+          '  只有 Codex 时，登录后可派两位工人，无需另备 API。\n'
+          '  Codex 和 OpenCode 都可用时，优先混用。需要已登录的 Codex 和一家可用的 OpenCode 提供商。\n'
+          '  只有 OpenCode 时，需要两家不同的可用提供商。同一家提供商的两个模型不够。\n'
+          '仅当所选 OpenCode 提供商还缺凭据时，才需登记 API。以 DeepSeek 为例，运行 aw key add deepseek。\n'
+          '准备好后可运行 aw demo，确认组合与费用后开始演示。\n'
+          '首次任务可直接看 docs/一张产品卡.md，无需先运行演示。')
     return 0
 
 
@@ -1004,7 +1030,8 @@ def doctor(args):
         failures += 1
         print('❌ 配置或钥匙串读取失败；请核对运行时交付及配置')
     try:
-        pool = model_inventory()
+        # 自检展示 agy 候选，但 live 不自动派这类新工人。
+        pool = model_inventory(include_agy=True)
         for choice in pool:
             print('候选组合：' + choice['worker'] + ' × ' + choice['model'] + '；可用性=' + choice.get('availability', 'unknown') + '；来源=' + choice.get('source', '发现接口'))
         pool = [row for row in pool if row['worker'] in available_tools]
@@ -1016,6 +1043,8 @@ def doctor(args):
         print('❌ ' + str(exc))
         pool = []
     if '--live' in args:
+        # 新工人须显式选择；诊断发现不代表同意自动消耗其订阅额度。
+        pool = [row for row in pool if row['worker'] != 'agy']
         if not pool:
             raise UserError('没有可用工人，无法 live 自检')
         # 每个可用框架选一个实际模型，完整模型覆盖由 calibrate 执行。
@@ -1092,7 +1121,8 @@ def calibrate(args, pool=None, live=False, fallback_pool=None):
             rows = [r for r in results if r['工人'] == worker and r['模型'] == model]
             passed = sum(r['通过验收'] for r in rows)
             seconds = sum(r['用时秒'] or 0 for r in rows)
-            cost = '订阅额度，金额未知' if worker == 'codex' else '未知（回执未提供金额）'
+            # agy 与 Codex 都不提供本轮金额，订阅额度不能折算成虚构美元。
+            cost = '订阅额度，金额未知' if worker in ('codex', 'agy') else '未知（回执未提供金额）'
             report.append('| %s × %s | %d/%d (%.0f%%) | %.3f | %s |' %
                           (worker, model, passed, len(rows), passed / len(rows) * 100, seconds, cost))
         failed = [row for row in results if not row['通过验收']]
@@ -1124,17 +1154,23 @@ def calibrate(args, pool=None, live=False, fallback_pool=None):
 
 
 HELP = '''aw：本机多工人入口（中文/英文命令均可）
+第一次派活？见 docs/一张产品卡.md，按示例建单项队列，先用 aw 派活 "$QUEUE" --并行 1 --试跑。
+已有账本任务号可用 aw 卡 新建 生成待填草稿。按卡首清单补齐后再派活，详见 aw 卡 新建 --help。
+
+  aw local doctor                    仅探测本机模型服务，--live --model 名称 明确试答
+  aw local models|ask|run …          模型列表、单次问答、带回执的文本任务
   aw key add|remove <家>          钥匙串登记或删除已登记条目
   aw key list                     列出各家的凭据来源
   aw board [start|stop|open|status] 前台启动、停自启、打开、状态
   aw ledger …                   原样传给账本
+  aw 接手 [任务号] [--json]       只读导览全部在途，指定原号可查结案卡（英文：handoff）
   aw card new <模板> <任务号> [--title …] [--round r1]  新建任务卡（中文：卡 新建、--标题、--轮）
   aw changelog append --change "…" --undo "…"  加锁分配台账编号
   aw 台账 追加 --改动 "…" --撤销 "…"            同上
   aw clean [--days N] [--yes]    清理收卡超过 N 天的私有目录；默认列出，删除另需确认
   aw merge <任务> <轮> --到 <开发版目录> [--基准 <目录>] [--试跑]  三方合并（中文：合并）
-  aw repro <任务> <轮> [--测试 名字] [--框架 输入|交付|路径] [--不套沙箱]  复现交付测试（中文：复现；英文选项：--test、--framework、--no-sandbox）
-  aw run codex|opencode …        原样传给执行脚本
+  aw repro <任务> <轮> [--测试 名字] [--框架 输入|交付|路径] [--不套沙箱]  复现交付测试（无沙箱须同时加 --我已审阅测试代码；中文：复现；英文选项：--test、--framework、--no-sandbox、--i-have-reviewed-test-code）
+  aw run codex|opencode|agy …        原样传给执行脚本
   aw dispatch 队列.json [--并行 N] [--额度上限 P] [--试跑]  一次派一批（中文：派活）
   aw release [--paid|--migrate|--undo-migration] / rollback [版本] / versions（发布 / 回滚 / 版本）
   aw verify [--paid]            宿主统一验收（中文：验收）；默认不调用真实模型
@@ -1154,21 +1190,41 @@ def main(args=None):
         raise UserError('需要 Python 3.9 或以上版本')
     args = list(sys.argv[1:] if args is None else args)
     aliases = {'密钥': 'key', '钥匙': 'key', '看板': 'board', '账本': 'ledger', '台账': 'changelog', '运行': 'run',
-               '派活': 'dispatch',
+               '派活': 'dispatch', '接手': 'handoff',
                '卡': 'card',
                '清理': 'clean', '验收': 'verify', '自检': 'doctor', '演示': 'demo', '校准': 'calibrate', '卸载': 'uninstall', '帮助': 'help'}
+    aliases['本地'] = 'local'
     aliases['合并'] = 'merge'  # 中文入口复用同一合并实现。
     aliases['复现'] = 'repro'
     aliases.update({'发布': 'release', '回滚': 'rollback', '版本': 'versions'})
     command = aliases.get(args[0], args[0]) if args else 'help'
     rest = args[1:]
-    if command in ('help', '--help', '-h'):
-        print(HELP)
+    if command not in ('local', 'dispatch') and not (command == 'run' and rest[:1] == ['local']):
+        os.environ.pop('FRCLYO_LOCAL_API_KEY', None)
+    if command in ('-V', '--version') and not rest:
+        print('friclyo-multiagent v0.4.0')
         return 0
+    if command in ('help', '--help', '-h'):
+        print(runtime("portable").HELP if os.name == "nt" else HELP)
+        return 0
+    if os.name == 'nt':
+        # 原生 Windows 先筛支持的入口，绝不回退到缺失隔离的外部 CLI。
+        if sys.version_info < (3, 11):
+            raise UserError('Windows 需要 Python 3.11 或以上版本')
+        result = runtime('portable').route(command, rest)
+        if result is not None:
+            return result
+    if command == 'local':
+        return runtime('local').main(rest)
+    if command == 'run' and rest[:1] == ['local']:
+        return runtime('local').worker_main(rest[1:])
     help_text = {
+        'handoff': 'aw 接手 [任务号] [--json]（英文：aw handoff）\n'
+                   '只读列出全部在途，含卡住任务。指定原号查看归属、交接和相对证据，也可回看终结卡。\n'
+                   '使用 FRCLYO_HOME。交接仅供核对，不认领、不授权、不派活。回执待验不等于验收通过。',
         'key': 'aw key add|remove <家>；aw key list（中文：密钥、钥匙）',
         'board': 'aw board [start|stop|open|status]（中文：看板）',
-        'run': 'aw run codex|opencode <任务号> <轮次> <任务卡> <模型> <档位> [超时]',
+        'run': 'aw run local <任务号> <轮次> <任务卡> <模型> [超时] 或 aw run codex|opencode|agy <任务号> <轮次> <任务卡> <模型> <档位> [超时]',
         'doctor': 'aw doctor [--live] [--yes|--no-input]；live 确认费用后执行真实自检',
         'demo': 'aw demo [--yes|--no-input]；确认费用后运行并行演示',
         'calibrate': 'aw calibrate [--yes|--no-input]；确认费用后运行三题校准',
@@ -1183,6 +1239,7 @@ def main(args=None):
     if command == 'verify':
         os.execv(sys.executable, [sys.executable, '-B', str(ROOT / 'tests/host/verify_all.py'), *rest])
     if command == 'repro': return runtime('repro').main(rest)
+    if command == 'handoff': return runtime('handoff').main(rest)
     if command == 'clean':
         return runtime('clean').main(rest)
     if command == 'merge': return runtime('merge').main(rest)  # 延迟加载，不影响其他命令。
@@ -1193,8 +1250,9 @@ def main(args=None):
     if command == 'ledger':
         return runtime('ledger').main(rest, prog='aw ' + args[0])
     if command == 'run':
-        if not rest or rest[0] not in ('codex', 'opencode'):
-            raise UsageError('用法：aw run codex|opencode <任务号> <轮次> <任务卡> <模型> <档位> [超时]')
+        # run 只透传所选入口，agy 的参数规则由独立脚本校验。
+        if not rest or rest[0] not in ('codex', 'opencode', 'agy'):
+            raise UsageError('用法：aw run codex|opencode|agy <任务号> <轮次> <任务卡> <模型> <档位> [超时]')
         script = ROOT / 'bin' / (rest[0] + '-worker.sh')
         os.execv(str(script), [str(script), *rest[1:]])
     if command == 'uninstall':

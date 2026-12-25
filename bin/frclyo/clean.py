@@ -117,7 +117,8 @@ def round_paths(root, task, round_id, closed):
     run = root / '交付' / task / round_id
     info = read_json(run / '运行信息.json')
     worker = info.get('工人')
-    if worker not in ('codex', 'opencode') or not dead_pid(info.get('进程号')):
+    # agy 也必须有可信回收证据，不能仅凭轮次名字删除临时文件。
+    if worker not in ('codex', 'opencode', 'agy') or not dead_pid(info.get('进程号')):
         raise Unsafe('工人仍在运行或无法确认进程已退出')
     control = root / '运行时/控制' / worker / task / round_id
     status, receipt = exit_evidence(control)
@@ -134,6 +135,9 @@ def round_paths(root, task, round_id, closed):
                  (runtime / ('worker-' + task + '.' + round_id + '.json'), 'file'),
                  (runtime / ('worker-' + task + '-' + round_id + '.json'), 'file'),
                  (isolation.round_tmp(root, run), 'dir')]
+    elif worker == 'agy':
+        # agy 临时文件只在本轮 .tmp；不把宿主 HOME 或安装目录当私有目录。
+        paths = [(run / '.tmp', 'dir')]
     else:
         paths = [(isolation.codex_tmp(root, run), 'dir')]
     # 控制证据最后删除，前面部分失败时仍可重试；不删除共享父目录。
@@ -300,6 +304,14 @@ def uninstall_external(root):
     for task in names(root / '交付'):
         for round_id in names(root / '交付' / task):
             run = root / '交付' / task / round_id
+            # agy 没有根外私有目录，卸载时不为它推导 Codex/OpenCode 临时路径。
+            try:
+                worker = read_json(run / '运行信息.json').get('工人')
+            except (OSError, ValueError):
+                # 旧轮可能没有运行信息；保持原有两种布局的检查，不改变旧清理行为。
+                worker = None
+            if worker == 'agy':
+                continue
             # 同时检查两种固定布局；不信任运行信息中的任意路径。
             for path in (isolation.codex_tmp(root, run), isolation.round_tmp(root, run)):
                 if path.is_relative_to(root):

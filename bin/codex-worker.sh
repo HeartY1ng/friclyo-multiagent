@@ -23,6 +23,8 @@ for v in "$TASK_ID" "$RUN_ID"; do
 done
 # 超时秒数必须是正整数（看板和计时器都要用它）
 [[ "$TIMEOUT_SEC" =~ ^[1-9][0-9]*$ ]] || { echo "超时秒数必须是正整数：$TIMEOUT_SEC" >&2; exit 2; }
+export CODEX_WORKER_NETWORK_TIMEOUT="${CODEX_WORKER_NETWORK_TIMEOUT:-600}"
+[[ "$CODEX_WORKER_NETWORK_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || { echo "持续断网时限必须为正整数秒" >&2; exit 2; }
 # 模型与档位优先询问本机 CLI；查询失败仅按同版本缓存拦截，异版缓存只提醒。
 BIN_DIR=$(cd "$(dirname "$0")" && pwd -P) || exit 2
 # 以真实路径重开脚本并持有版本读锁；切换不影响本轮，清理也不能删掉运行中的代码。

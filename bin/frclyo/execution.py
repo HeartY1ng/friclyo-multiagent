@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import selectors
 import shutil
@@ -29,7 +30,7 @@ def result_limit():
 
 def start_proxy(provider, control, parent):
     """宿主监督入口：取 key -> 匿名管道 -> exec 代理；argv/env/磁盘无 key。"""
-    from . import keys
+    from . import keys, config
     from .worker import PROXY_ROUTES
     read_fd = write_fd = None
     try:
@@ -37,6 +38,13 @@ def start_proxy(provider, control, parent):
             raise ValueError()
         if int(parent) <= 1 or os.getppid() != int(parent):
             raise ValueError()
+        # 在宿主读取配置并严格校验；只把合法回环端点交给代理，避免凭据进入 argv。
+        endpoint = config.loopback_http_proxy(config.load()['codex']['proxy'])
+        proxy_args = []
+        if endpoint is not None:
+            host, port = endpoint
+            authority = ('[' + host + ']') if ':' in host else host
+            proxy_args = ['--loopback-http-proxy', 'http://%s:%d' % (authority, port)]
         value = keys.get_key(provider)
         if value is None:
             print('未取得本轮提供方凭据；代理和工人未启动。请检查钥匙串读取提示或登记本家 key。', file=sys.stderr)
@@ -60,7 +68,7 @@ def start_proxy(provider, control, parent):
         # exec 保持 PID/父 PID，沿用 shell 的清理和代理孤儿检查协议。
         # 空环境也排除 SSL_CERT_FILE/HTTPS_PROXY 等对认证目的地的覆盖。
         os.execve(sys.executable, [sys.executable, '-I', str(script), '--provider', provider,
-                  '--log', str(Path(control) / '代理拒绝.log'), '--parent-pid', str(parent)], {})
+                  '--log', str(Path(control) / '代理拒绝.log'), '--parent-pid', str(parent)] + proxy_args, {})
     except Exception:
         print('代理准备失败：检查本家凭据与固定认证路由', file=sys.stderr)
         return 2
@@ -106,12 +114,32 @@ def _read_at(parent, name, limit):
 
 def safe_read(path, limit=RESULT_LIMIT):
     path = Path(path)
+    if os.name == 'nt':
+        # 与看板共享 Win32 句柄校验，持有各级目录到读取结束。
+        from . import _windows_reader as win
+        with win.directory(path.absolute().parent) as parent:
+            with os.fdopen(win.read_fd(parent, path.name), 'rb') as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+                    raise ValueError('需要符合大小限制的独立普通文件')
+                data = stream.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError('文件超过读取限制')
+                return data
     with directory(path.parent) as parent:
         return _read_at(parent, path.name, limit)
 
 
 def exclusive_write(path, data):
     path = Path(path)
+    if os.name == 'nt':
+        from . import _windows_reader as win
+        with win.directory(path.absolute().parent) as parent:
+            with (parent / win.single_name(path.name)).open('xb') as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        return
     with directory(path.parent) as parent:
         fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                      0o600, dir_fd=parent)
@@ -125,6 +153,23 @@ def exclusive_write(path, data):
 def atomic_write(path, data):
     """临时文件与目标同目录；replace 只替换链接本身，永不打开旧目标。"""
     path = Path(path)
+    if os.name == 'nt':
+        # 同目录独占创建，刷入磁盘后一次替换，失败时只回收本次创建的临时文件。
+        from . import _windows_reader as win
+        from .config import check_local_path
+        path = check_local_path(path.absolute())
+        with win.directory(path.parent):
+            temp = path.with_name('.host-' + uuid.uuid4().hex)
+            stream = temp.open('xb')
+            try:
+                with stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temp, check_local_path(path))
+            finally:
+                temp.unlink(missing_ok=True)
+        return
     with directory(path.parent) as parent:
         name = '.host-' + uuid.uuid4().hex
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -183,6 +228,15 @@ def capture_directory(worker, run):
     if len(relative.parts) != 2 or any(p in ('.', '..') for p in relative.parts):
         raise ValueError('无效轮次目录')
     return Path(cfg['control_dir']).parent / worker / relative
+
+
+def opencode_steps(content, steps):
+    """Keep the config file and OPENCODE_CONFIG_CONTENT on the same step limit."""
+    if type(steps) is not int or steps <= 0:
+        raise ValueError('步数必须为正整数')
+    settings = json.loads(content)
+    settings.setdefault('agent', {}).setdefault('worker', {})['steps'] = steps
+    return json.dumps(settings, ensure_ascii=False)
 
 
 def prepare_runtime(runtime, task, run, content):
@@ -446,7 +500,56 @@ def monitor_process(child, seconds, parent, proxy, timeout_code, reason, drain, 
     status['group_reaped'] = reap_group(child)
 
 
-def supervise(command, task, control, seconds, parent, timeout_code, proxy=0, provider=None):
+class NetworkWait:
+    """Only Codex transport errors start the timer; real progress clears it.
+
+    Parse complete stdout JSONL records across pipe reads. Stderr, tool output,
+    malformed lines and unrelated errors cannot reset an ongoing outage.
+    """
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self.since = None
+        self.pending = bytearray()
+        self.discard = False
+
+    def feed(self, block):
+        for part in block.splitlines(keepends=True):
+            # JSONL uses LF only; splitlines also splits CR, so retain until LF.
+            if not self.discard:
+                self.pending.extend(part)
+                if len(self.pending) > 1024 * 1024:
+                    self.pending.clear()
+                    self.discard = True
+            if not part.endswith(b'\n'):
+                continue
+            if not self.discard:
+                try:
+                    event = json.loads(self.pending)
+                except (ValueError, UnicodeError):
+                    event = None
+                if isinstance(event, dict):
+                    kind, message = event.get('type'), event.get('message')
+                    if (kind == 'error' and isinstance(message, str)
+                            and message.startswith('Reconnecting')
+                            and 'waiting for network' in message.lower()):
+                        if self.since is None:
+                            self.since = time.monotonic()
+                    # Session/turn startup and local tool lifecycle events do not
+                    # prove that the model transport has recovered. Only model
+                    # output or a successfully completed turn clears the outage.
+                    elif kind == 'turn.completed' or (
+                            kind in ('item.started', 'item.updated', 'item.completed')
+                            and isinstance(event.get('item'), dict)
+                            and event['item'].get('type') in ('agent_message', 'reasoning')):
+                        self.since = None
+            self.pending.clear()
+            self.discard = False
+
+    def expired(self):
+        return self.since is not None and time.monotonic() - self.since >= self.seconds
+
+
+def supervise(command, task, control, seconds, parent, timeout_code, proxy=0, provider=None, *, worker=None):
     """宿主独占日志句柄；子进程只拿 pipe，不能经 stdout fd 改写捕获文件。"""
     control = Path(control)
     reason = [0]
@@ -457,9 +560,17 @@ def supervise(command, task, control, seconds, parent, timeout_code, proxy=0, pr
     status = dict(rc=125, timed_out=False, group_reaped=False, errors=[])
     child = None
     try:
+        network_wait = None
+        # agy 没有 Codex 的重连事件，只使用总超时；旧调用默认保持原判断。
+        if not provider and worker != 'agy':
+            network_seconds = int(os.environ.get('CODEX_WORKER_NETWORK_TIMEOUT', '600'))
+            if network_seconds <= 0:
+                raise ValueError('持续断网时限必须为正整数秒')
+            network_wait = NetworkWait(network_seconds)
         # OpenCode 子进程只获得显式允许的运行环境；监督器不再为它取 key。
-        from .worker import worker_environment
-        child_env = worker_environment() if provider else None
+        from .worker import worker_environment, agy_environment
+        # agy 保留 HOME 登录和代理，只在交给子进程时移除密钥类变量。
+        child_env = agy_environment() if worker == 'agy' else (worker_environment() if provider else None)
         if os.getppid() != parent:
             raise ValueError('启动前父进程已退出')
         with contextlib.ExitStack() as stack:
@@ -488,11 +599,18 @@ def supervise(command, task, control, seconds, parent, timeout_code, proxy=0, pr
                         continue
                     room = max(0, LOG_LIMIT - total[0])
                     key.data.write(block[:room])
+                    if network_wait is not None and key.fileobj is child.stdout:
+                        network_wait.feed(block)
                     total[0] += len(block)
                     if total[0] > LOG_LIMIT:
                         if not reason[0]:
                             reason[0] = 125
                             status['errors'].append('stdout/stderr 合计超过 64 MiB')
+                if (network_wait is not None and network_wait.expired()
+                        and child.poll() is None and not reason[0]):
+                    reason[0] = 125
+                    status['network_interrupted'] = True
+                    status['errors'].append('网络中断：持续断网超过 %s 秒；交付可能已写好，可复查或重派' % network_wait.seconds)
             monitor_process(child, seconds, parent, proxy, timeout_code, reason, drain, status)
             # 整组回收后管道只含有限的尾部数据；脱组后仍持有管道也不能无限等待。
             until = time.monotonic() + 1
@@ -547,13 +665,35 @@ def task_project(run):
 
 def receipt_summary(control, run, receipt=None):
     """只打印可信回执摘要，不读取或打印结果正文。"""
+    # 只有本次从宿主控制目录成功读取的回执才能证明该路径可用。
+    host_path = None
     if receipt is None:
-        receipt = json.loads(safe_read(Path(control) / 'receipt.json'))
+        host_path = Path(control) / 'receipt.json'
+        receipt = json.loads(safe_read(host_path))
     # 项目与状态归一为单行，避免控制字符制造额外 stdout 行。
     project = ''.join(c for c in receipt.get('项目', '') if c.isprintable())
-    print('【项目 %s】%s %s %s（回执：%s）' % (
-        project, receipt['任务编号'], receipt['轮次编号'], receipt['状态'],
-        Path(run) / '回执.json'))
+    label, path, guidance = '回执', Path(run) / '回执.json', ''
+    if receipt['状态'] in ('失败', '超时'):
+        # 摘要沿用 stdout，管道、重定向和无法判定的流保持原单行格式。
+        try:
+            interactive = sys.stdout.isatty()
+        except (AttributeError, OSError, ValueError):
+            interactive = False
+        if interactive:
+            # finalize 在公开回执写入失败时最后追加此条。只看固定前缀，不展示异常内容。
+            errors = receipt.get('错误')
+            if (host_path is not None and isinstance(errors, list) and errors
+                    and isinstance(errors[-1], str) and errors[-1].startswith('回执发布失败：')):
+                label, path = '公开回执发布失败，请查宿主回执', host_path
+            # 未确认回收不等于仍在运行。只有布尔真才可提示核对部分成果。
+            reaped = receipt.get('进程组已回收')
+            if reaped is True:
+                guidance = '。进程组已回收，请先核对原轮回执，检查是否已有部分成果，再决定是否重派。'
+            else:
+                state = '尚未确认进程组退出' if reaped is False else '进程组回收状态未知'
+                guidance = '。%s，暂勿重派。请先核对原轮回执和进程状态。' % state
+    print('【项目 %s】%s %s %s（%s：%s）%s' % (
+        project, receipt['任务编号'], receipt['轮次编号'], receipt['状态'], label, path, guidance))
 
 
 def finalize(worker, run, control, task, round_id, model, level, start, end, rule_sha,
@@ -575,8 +715,13 @@ def finalize(worker, run, control, task, round_id, model, level, start, end, rul
                '退出码': rc, '开始': start, '结束': end, '守则sha256': rule_sha,
                '结果sha256': None, '进程组已回收': status['group_reaped']}
     sha, completed, usage, tid, commands = None, False, None, None, 0
+    step_finished, finish_reason = False, None
+    step_open, step_message = False, None
+    step_errors = set()
     texts, seen, tokens = [], set(), {}
     captured = b''
+    # agy 只信最后一个 result，前一次成功不能覆盖随后失败或坏格式。
+    agy_last, agy_seen = None, False
     # 无法确认回收时只写失败回执，绝不读工人产物或更新模型记录。
     if status['group_reaped']:
         try:
@@ -603,11 +748,55 @@ def finalize(worker, run, control, task, round_id, model, level, start, end, rul
                         completed = False
                     elif kind == 'item.completed' and isinstance(e.get('item'), dict) and e['item'].get('type') == 'command_execution':
                         commands += 1
+                elif worker == 'agy':
+                    # 实测协议为 event + 同名嵌套对象，不能按 OpenCode 的 type/part 解析。
+                    if e.get('event') == 'result':
+                        agy_seen, agy_last = True, e.get('result')
+                    elif e.get('event') == 'step_update':
+                        step = e.get('step_update')
+                        if isinstance(step, dict) and step.get('step_type') == 'tool' and step.get('state') == 'DONE':
+                            commands += 1
                 else:
                     part = e.get('part') or {}
+                    # 正文只属于 start/finish 围住的当前步骤；messageID 是
+                    # 附加一致性校验，不能代替边界（多步可能共用一个 ID）。
+                    # 一旦边界/归属有矛盾，后来的正常 stop 也不能洗掉错误。
+                    if kind in ('step_start', 'step_finish', 'tool_use', 'text'):
+                        if kind == 'step_start':
+                            if step_open:
+                                step_errors.add('OpenCode 步骤边界重叠：前一步缺少 step_finish')
+                            step_open, step_message, texts = True, None, []
+                        elif not step_open:
+                            step_errors.add('OpenCode 步骤边界缺失：%s 没有对应的 step_start' % kind)
+                        if not isinstance(e.get('part', {}), dict):
+                            step_errors.add('OpenCode 步骤事件 part 无效，无法确认正文归属')
+                        else:
+                            # 真实样本使用 part.messageID；若顶层也提供 ID，
+                            # 两处及本步骤所有已提供的 ID 必须一致。
+                            for fields in (e, part):
+                                if 'messageID' not in fields:
+                                    continue
+                                message = fields['messageID']
+                                if not isinstance(message, str) or not message.strip():
+                                    step_errors.add('OpenCode 步骤 messageID 无效，无法确认正文归属')
+                                elif step_message is None:
+                                    step_message = message
+                                elif message != step_message:
+                                    step_errors.add('OpenCode 步骤 messageID 归属矛盾')
+                            if kind == 'text' and not isinstance(part.get('text'), str):
+                                step_errors.add('OpenCode 步骤正文无效，无法确认最终结果')
+                    # 结束状态与用量字段无关；只信最后一步的协议结束原因。
+                    # 后续步骤/工具/正文会撤销先前的 stop，直到再次收到结束事件。
+                    if kind == 'step_finish':
+                        step_open = False
+                        step_finished = True
+                        finish_reason = part.get('reason') if isinstance(part, dict) else None
+                        completed = finish_reason == 'stop'
+                    elif kind in ('step_start', 'tool_use', 'text'):
+                        completed = False
                     if not isinstance(part, dict):
                         continue
-                    if kind == 'text' and isinstance(part.get('text'), str) and part['text']:
+                    if kind == 'text' and step_open and isinstance(part.get('text'), str):
                         texts.append(part['text'])
                     elif kind == 'tool_use':
                         commands += 1
@@ -629,6 +818,46 @@ def finalize(worker, run, control, task, round_id, model, level, start, end, rul
                         if isinstance(value, str):
                             # 事件字段也可能含代理码点，回执必须能编码为 UTF-8。
                             seen.add(value.encode('utf-8', errors='backslashreplace').decode('utf-8'))
+            # agy 的成功需同时满足协议状态、非空正文和无软拒绝；不能只看退出码。
+            if worker == 'agy':
+                if not agy_seen:
+                    errors.append('agy 缺少 result 事件')
+                elif not isinstance(agy_last, dict):
+                    errors.append('agy 最后 result 格式无效')
+                else:
+                    response = agy_last.get('response')
+                    denied_actions = agy_last.get('denied_actions')
+                    tid = agy_last.get('conversation_id')
+                    raw_usage = agy_last.get('usage')
+                    if isinstance(raw_usage, dict):
+                        usage = {dst: raw_usage[src] for src, dst in (
+                            ('input_tokens', 'input_tokens'), ('output_tokens', 'output_tokens'),
+                            ('cache_read_tokens', 'cached_input_tokens'), ('thinking_tokens', 'reasoning_output_tokens'))
+                            if src in raw_usage}
+                    if agy_last.get('status') != 'SUCCESS':
+                        errors.append('agy result 未成功：' + json.dumps(
+                            {'status': agy_last.get('status'), 'error': agy_last.get('error')}, ensure_ascii=False)[:600])
+                    if not isinstance(response, str) or not response.strip():
+                        errors.append('agy response 为空或不是字符串')
+                    if denied_actions:
+                        errors.append('权限软拒绝：' + json.dumps(denied_actions, ensure_ascii=False)[:600])
+                    completed = (agy_last.get('status') == 'SUCCESS' and isinstance(response, str)
+                                 and bool(response.strip()) and not denied_actions)
+                    if completed:
+                        texts = [response]
+            errors.extend(sorted(step_errors))
+            if worker == 'opencode' and not completed:
+                if not step_finished:
+                    errors.append('OpenCode 缺少 step_finish 事件，无法确认正常结束')
+                elif finish_reason == 'length':
+                    errors.append('OpenCode 输出被截断（length）')
+                elif finish_reason == 'tool-calls':
+                    errors.append('OpenCode 停在工具调用中途，未收到正常收尾')
+                elif finish_reason == 'stop':
+                    errors.append('OpenCode 后续步骤未收尾，未收到新的 step_finish')
+                else:
+                    errors.append('OpenCode step_finish 结束原因缺失或非正常：' +
+                                  json.dumps(finish_reason, ensure_ascii=True)[:100])
             # 即使 OpenCode 会从可信文本生成结果，也先拒绝工人放置的恶意节点。
             limit = result_limit()
             result = run / '结果.txt'
@@ -636,17 +865,34 @@ def finalize(worker, run, control, task, round_id, model, level, start, end, rul
                 data = safe_read(result, limit)
             except FileNotFoundError:
                 data = None
-            if worker == 'opencode' and texts:
+            if worker == 'agy':
+                # 结果仅来自可信捕获的最后 result，绝不采用工人预先放置的结果说明。
+                data = texts[-1].encode('utf-8') if completed else None
+                if data is not None:
+                    if len(data) > limit:
+                        raise ValueError('结果超过 WORKER_RESULT_MAX_BYTES 上限')
+                    atomic_write(result, data)
+            if worker == 'opencode' and texts and not step_errors:
+                # The final answer is the CLI's step-limit summary. Do not infer
+                # exhaustion from tool counts or quoted text in earlier events.
+                if re.match(r'^(?:已达到本代理的最大步骤限制|已到最大步骤限制|'
+                            r'(?:I have |You have )?reached (?:the )?max(?:imum)? (?:number of )?steps?\b)',
+                            texts[-1].strip(), re.I):
+                    errors.append('步数用完：OpenCode 已达到最大步骤限制，交付未确认完成')
                 data = (texts[-1].strip() + '\n').encode(
                     'utf-8', errors='surrogateescape' if encoding_error else 'strict')
                 if len(data) > limit:
                     raise ValueError('结果超过 WORKER_RESULT_MAX_BYTES 上限')
                 atomic_write(result, data)
+            if worker == 'opencode' and (not texts or not texts[-1].strip()):
+                errors.append('OpenCode 最后步骤结果为空：该步骤没有非空正文，无法确认完成')
             if data is not None:
                 sha = hashlib.sha256(data).hexdigest()
         except (OSError, ValueError) as exc:
             errors.append('后处理拒绝：' + str(exc))
     if worker == 'opencode':
+        if rc:
+            errors.append('OpenCode 进程非零退出：%s' % rc)
         denied = None
         try:
             denied = int(json.loads(safe_read(control / '代理.stdout', LOG_LIMIT).splitlines()[-1])['拒绝次数'])
@@ -663,6 +909,12 @@ def finalize(worker, run, control, task, round_id, model, level, start, end, rul
         receipt.update({'变体': level or '默认', '事件中出现的模型': sorted(seen),
                         '工具调用数': commands, '用量': tokens or None,
                         '网络': {'放行': [target], '拒绝次数': denied}})
+    elif worker == 'agy':
+        # agy 不借用 Codex 的网络/快速档字段，也不虚构代理计数。
+        if rc:
+            errors.append('agy 进程非零退出：%s' % rc)
+        receipt.update({'思考档位': level or '默认', 'CLI版本': version, 'threadId': tid,
+                        '工具调用数': commands, '用量': usage})
     else:
         receipt.update({'思考档位': level, 'CLI版本': version, 'threadId': tid,
                         '模型清单来源': os.environ.get('CODEX_MODEL_SOURCE'),
@@ -670,7 +922,7 @@ def finalize(worker, run, control, task, round_id, model, level, start, end, rul
                         '命令网络': '开' if os.environ.get('CODEX_WORKER_NET') == '1' else '关',
                         '网页搜索': os.environ.get('CODEX_WORKER_WEB', '0') == '1',
                         '快速档': os.environ.get('CODEX_WORKER_FAST_ON', '0') == '1'})
-    ok = rc == 0 and sha is not None and not errors and status['group_reaped'] and (completed or worker == 'opencode')
+    ok = rc == 0 and sha is not None and not errors and status['group_reaped'] and completed
     if status['group_reaped']:
         from .models import observe
         try:
@@ -714,7 +966,8 @@ def prepare_input_cli(args):
         receipt = {'项目': task_project(run), '工人': worker, '模型': model, '任务编号': task, '轮次编号': round_id,
                    '退出码': 2, '状态': '准备失败', '错误': ['素材复制失败：' + str(exc)],
                    '守则sha256': rule_sha, '结果sha256': None}
-        receipt['思考档位' if worker == 'codex' else '变体'] = level
+        # agy 的准备失败同样记录 effort；现有工人字段和值保持不变。
+        receipt['思考档位' if worker in ('codex', 'agy') else '变体'] = (level or '默认') if worker == 'agy' else level
         if worker == 'codex':
             receipt['模型清单来源'] = os.environ.get('CODEX_MODEL_SOURCE')
             receipt['命令网络'] = '开' if os.environ.get('CODEX_WORKER_NET') == '1' else '关'
@@ -743,8 +996,16 @@ def main():
     if mode == 'runtime':
         print(prepare_runtime(*args))
         return 0
+    if mode == 'steps-config':
+        print(opencode_steps(*args, steps=int(os.environ.get('OPENCODE_WORKER_STEPS', '40'))))
+        return 0
     if mode == 'supervise':
         worker, control, seconds, parent, proxy, provider, task, *command = args
+        # 按 UTF-8 字节读全文，保留 CRLF 和末尾换行；stdin 仍交同一个任务文件。
+        if worker == 'agy':
+            command = [*command, '-p', Path(task).read_bytes().decode('utf-8')]
+            return supervise(command, task, control, int(seconds), int(parent), 124,
+                             int(proxy), provider or None, worker='agy')
         return supervise(command, task, control, int(seconds), int(parent),
                          124 if worker == 'codex' else 142, int(proxy), provider or None)
     if mode == 'summary':

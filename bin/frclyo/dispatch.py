@@ -1,6 +1,5 @@
 """批量派活：先整批校验，再按空闲槽启动已有工人脚本；不替大脑验收。"""
 import argparse
-import fcntl
 import json
 import math
 import os
@@ -15,7 +14,10 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from . import config, ledger, models
+from . import config, ledger, execution
+if os.name != 'nt':
+    import fcntl
+    from . import models
 from .execution import directory, safe_read
 from .isolation import validate_run
 
@@ -121,14 +123,31 @@ def read_quota(cfg, timeout=20):
                 process.stdout.close()
 
 
+def _interactive_stderr():
+    """重定向、没有终端或流已关闭时，沿用原有输出。"""
+    try:
+        return sys.stderr.isatty()
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _notice(message):
+    """终端断开不能中断调度或把已启动项记为失败。"""
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def validate_queue(raw, cfg):
     """只读校验并收集所有条目的错误；本函数不创建任何批次文件。"""
     if not isinstance(raw, list):
         return [], ['队列必须是 JSON 列表']
     cards = ledger.fold(ledger.read_events(Path(cfg['ledger_file'])))
-    jobs, errors, seen = [], [], set()
+    jobs, errors, seen = [], [], {}
+    interactive = _interactive_stderr()
     root = Path(cfg['work_dir'])
-    allowed = {'任务', '轮', '工人', '模型', '档位', '变体', '超时', '卡', '输入', *SWITCHES}
+    allowed = {'任务', '轮', '工人', '模型', '档位', '变体', '超时', '卡', '输入', '步数', *SWITCHES}
     catalogs, codex_version = {}, None
     for number, raw_job in enumerate(raw, 1):
         problems = []
@@ -145,26 +164,58 @@ def validate_queue(raw, cfg):
         if not valid_names:
             problems.append('任务/轮只能含字母数字和 -_，且不能以 - 开头')
         else:
-            if (task, rnd) in seen:
-                problems.append('同一任务/轮重复')
-            seen.add((task, rnd))
+            # 用原队列的序号定位两项，省略轮次与显式 r1 共用第一次出现的位置。
+            first = seen.setdefault((task, rnd), number)
+            if first != number:
+                detail = '（与第 %d 项相同，任务 %s，轮次 %s），请核对并去重' % (
+                    first, task, rnd) if interactive else ''
+                problems.append('同一任务/轮重复' + detail)
             if task not in cards:
                 problems.append('任务未在账本开卡')
             elif cards[task]['状态'] in ledger.TERMINAL:
                 problems.append('任务已收卡；需大脑先恢复为在途任务')
             run = Path(cfg['deliver_dir']) / task / rnd
             try:
-                validate_run(root, run)
+                validate_run(root, config.check_local_path(run))
                 if os.path.lexists(run):
-                    problems.append('轮次路径已存在（包括文件或断链）')
+                    # 只有原校验明确发现节点才提示核实原轮，路径校验异常仍单独报告。
+                    detail = '，请先核实原轮 %s/%s 的回执和交付，勿重复派发' % (
+                        task, rnd) if interactive else ''
+                    problems.append('轮次路径已存在（包括文件或断链）' + detail)
             except (OSError, ValueError):
                 problems.append('轮次路径不是交付下的真实目录路径')
-        if worker not in ('codex', 'opencode'):
-            problems.append('工人必须是 codex / opencode')
-        if not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9._/-]*', model):
+        # agy 只显式派活；不借用 Codex 的额度或功能开关语义。
+        if os.name == 'nt' and worker != 'local':
+            errors.append('第 %d 项：Windows 原生调度仅支持 local 文本工人' % number)
+            continue
+        if worker not in ('codex', 'opencode', 'agy', 'local'):
+            problems.append('工人必须是 codex / opencode / agy / local')
+        if worker == 'local':
+            # 队列只选模型，不能改服务地址、读环境变量或增加工具权限。
+            from .local_api import _name, _cloud
+            if not _name(model) or _cloud(model) or model.startswith('-'):
+                problems.append('需要有效本地模型名称')
+            if not isinstance(task, str) or not ledger.TASK_ID.fullmatch(task) or not isinstance(rnd, str) or not re.fullmatch(r'r[1-9][0-9]{0,8}', rnd):
+                problems.append('本地工人只接受已开卡编号和 r1 等轮次')
+            elif task in cards and cards[task]['状态'] != '开卡':
+                problems.append('请先恢复当前任务')
+            if '输入' in job or job.get('档位') or job.get('变体') or any(job.get(k) for k in SWITCHES):
+                problems.append('local 只读取指定任务卡，不支持输入目录、档位或工具开关')
+            job.setdefault('档位', '')
+            local_cfg = cfg.get('local', {})
+            if not isinstance(local_cfg, dict):
+                problems.append('local 配置必须为对象')
+                local_cfg = {}
+            job.setdefault('超时', local_cfg.get('timeout', 120))
+            if type(job['超时']) is int and job['超时'] > 600:
+                problems.append('本地超时不能超过 600 秒')
+        elif not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9._/-]*', model):
             problems.append('模型必须为有效的非空名称')
         elif worker == 'opencode' and not re.fullmatch(r'[a-z0-9-]+/[A-Za-z0-9._-]+', model):
             problems.append('OpenCode 模型应为 家/模型')
+        # agy 的 effort 可省略，默认交给 CLI；旧工人仍要求显式档位。
+        if worker == 'agy' and '档位' not in job and '变体' not in job:
+            job['档位'] = ''
         if '档位' not in job and '变体' not in job:
             problems.append('必须显式提供档位或变体（OpenCode 默认变体可写空串）')
         level = job.get('档位', job.get('变体'))
@@ -172,16 +223,28 @@ def validate_queue(raw, cfg):
             problems.append('档位和变体不能冲突')
         if not isinstance(level, str) or not re.fullmatch(r'[a-z]*', level) or (worker == 'codex' and not level):
             problems.append('档位/变体必须为小写字母；Codex 不可为空')
+        # 固定档位检查不依赖在线模型清单，读清单失败也不能放过坏 effort。
+        if worker == 'agy' and level not in models.AGY_LEVELS:
+            problems.append('agy 档位只接受 low|medium|high|xhigh|max 或空串')
         if type(job.get('超时')) is not int or job['超时'] <= 0:
             problems.append('超时必须为正整数秒')
+        if worker == 'opencode':
+            job.setdefault('步数', 40)
+            if type(job['步数']) is not int or job['步数'] <= 0:
+                problems.append('步数必须为正整数')
+        elif '步数' in job:
+            problems.append('步数只适用于 OpenCode')
         for key in SWITCHES:
             value = job.get(key, 0)
             if type(value) not in (bool, int) or value not in (0, 1):
                 problems.append(key + '必须为 0/1 或布尔值')
             elif worker == 'opencode' and value:
                 problems.append('现有 OpenCode 入口不支持开启' + key)
+            elif worker == 'agy' and value:
+                # agy 功能默认全开；出现开启标志说明队列把它误当成 Codex。
+                problems.append('agy 功能默认全开，不接受开启开关：' + key)
             job[key] = value
-        if worker in ('codex', 'opencode') and isinstance(model, str) and isinstance(level, str):
+        if worker in ('codex', 'opencode', 'agy') and isinstance(model, str) and isinstance(level, str):
             if worker not in catalogs:
                 try:
                     catalogs[worker] = models.dispatch_catalog(worker, cfg)
@@ -210,13 +273,21 @@ def validate_queue(raw, cfg):
         # 默认路径相对数据根；显式相对路径也采用同一规则，不受调用 cwd 影响。
         if valid_names:
             for key, default in (('卡', '任务卡/%s-%s.txt' % (task, rnd)), ('输入', '素材/' + task)):
+                if worker == 'local' and key == '输入':
+                    continue
                 value = job.get(key, default)
                 if not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
                     problems.append(key + '路径必须是非空文字且不含控制字符')
                     continue
-                path = Path(value).expanduser()
-                path = path if path.is_absolute() else root / path
-                job[key] = str(path.absolute())
+                try:
+                    path = Path(value).expanduser()
+                    if os.name == 'nt' and (path.drive or path.root) and not path.is_absolute():
+                        raise ValueError
+                    path = path if path.is_absolute() else root / path
+                    job[key] = str(config.check_local_path(path.absolute()))
+                except (OSError, RuntimeError, ValueError):
+                    problems.append(key + '路径无效，请使用本地文件路径')
+                    continue
                 if key == '卡' and not path.is_file():
                     problems.append('卡文件不存在或不是普通文件：' + str(path))
                 if key == '输入' and not path.is_dir():
@@ -231,8 +302,15 @@ def validate_queue(raw, cfg):
 
 def worker_command(job):
     """只拼现有脚本参数；权限、输入复制、监督和回执仍由脚本负责。"""
+    if job['工人'] == 'local':
+        return ([sys.executable, '-I', '-X', 'utf8', '-B', str(BIN / 'aw'), 'local', 'run',
+                 job['任务'], job['轮'], '--card', job['卡'], '--model', job['模型'],
+                 '--timeout', str(job['超时'])], dict(os.environ))
     env = dict(os.environ, WORKER_INPUT_DIR=job['输入'])
+    env.pop('FRCLYO_LOCAL_API_KEY', None)
     env.update({variable: str(int(job[key])) for key, variable in SWITCHES.items()})
+    if job['工人'] == 'opencode':
+        env['OPENCODE_WORKER_STEPS'] = str(job.get('步数', 40))
     return ([str(BIN / (job['工人'] + '-worker.sh')), job['任务'], job['轮'], job['卡'],
              job['模型'], job['档位'], str(job['超时'])], env)
 
@@ -243,9 +321,12 @@ def note_start(job, cfg, batch):
     with ledger.LedgerLock(path) as lock:
         ledger.require_card(ledger.fold(ledger.read_events(path)), job['任务'], active=True)
         run = Path(cfg['deliver_dir']) / job['任务'] / job['轮']
-        validate_run(cfg['work_dir'], run)
+        validate_run(cfg['work_dir'], config.check_local_path(run))
         if os.path.lexists(run):
-            raise FileExistsError('轮次在校验后被占用')
+            # 保留异常类型和日志文本，锁外提示只认本分支，不把日志重名等当成轮次冲突。
+            conflict = FileExistsError('轮次在校验后被占用')
+            conflict.round_occupied = True
+            raise conflict
         lock.append([ledger.event('备注', job['任务'], 内容='批次 %s 派出 %s' % (batch, job['轮']))])
 
 
@@ -260,7 +341,8 @@ def read_receipt(job, cfg):
     """优先可信控制目录回执；准备失败可能只有公开副本，读取时拒绝链接/FIFO。"""
     paths = [Path(cfg['work_dir']) / '运行时/控制' / job['工人'] / job['任务'] / job['轮'] / 'receipt.json',
              Path(cfg['deliver_dir']) / job['任务'] / job['轮'] / '回执.json']
-    for path in paths:
+    # local 不启子进程沙箱，无私有控制目录；只读本轮原子发布的回执。
+    for path in (paths[1:] if job['工人'] == 'local' else paths):
         try:
             receipt = json.loads(safe_read(path, 1_000_000))
         except FileNotFoundError:
@@ -282,7 +364,8 @@ def token_count(row):
     def count(key):
         value = usage.get(key, 0)
         return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else 0
-    if row['工人'] == 'codex':
+    # agy 已映射到 input/output_tokens，缓存和思考不重复加进总数。
+    if row['工人'] in ('codex', 'agy', 'local'):
         return count('input_tokens') + count('output_tokens')
     if type(usage.get('total')) in (int, float):
         return count('total')
@@ -352,6 +435,11 @@ def save_batch(parent, info):
 def validation_failed(raw, cfg, parallel, limit):
     info = batch_info(raw if isinstance(raw, list) else [], parallel, limit)
     info.update(结束时间=datetime.now(timezone.utc).isoformat(), 结束状态='校验失败')
+    if os.name == 'nt':
+        output = config.check_local_path(Path(cfg['work_dir']) / '运行时/派活')
+        output.mkdir(parents=True, exist_ok=True)
+        execution.write_json(output / (info['批次号'] + '.批次.json'), info)
+        return
     with directory(Path(cfg['work_dir']) / '运行时/派活', create=True) as parent:
         save_batch(parent, info)
 
@@ -375,6 +463,33 @@ def dispatch(jobs, cfg, parallel, limit):
                          0o600, dir_fd=parent)
             with os.fdopen(fd, 'w', encoding='utf-8') as journal:
                 print('批次记录：' + str(output / (batch + '.jsonl')), flush=True)
+                # 进度只读本批队列和已落盘终态。运行数只计已创建的脚本进程，备注不算启动。
+                interactive = _interactive_stderr()
+                counts = dict(完成=0, 失败=0, 额度跳过=0, 被中断=0)
+                previous_progress = None
+
+                def progress(waits):
+                    nonlocal previous_progress
+                    if not interactive:
+                        return
+                    # 满槽会令下一次扫描提前停止，扫描范围缩小本身不是队列变化。
+                    # 首次发现锁忙时可能还没有脚本启动，仍要显示这次等待。
+                    waiting = bool(waits) and not interrupted
+                    state = (len(pending), len(running), len(rows), interrupted, waiting)
+                    if state == previous_progress:
+                        return
+                    previous_progress = state
+                    line = '批次进度（共 %d 项）排队 %d | 脚本运行中 %d | ' % (
+                        len(jobs), len(pending), len(running))
+                    line += '完成 {完成} | 失败 {失败} | 额度跳过 {额度跳过} | 被中断 {被中断}'.format(**counts)
+                    if interrupted:
+                        line += ' | 已停派' + ('，等待已启动的脚本结束' if running else '')
+                    elif waiting:
+                        # 每类只举一个实际等待的任务，停派后不沿用扫描中途的原因。
+                        for reason, job in waits.items():
+                            line += ' | %s/%s 等待（%s）' % (job['任务'], job['轮'], reason)
+                    _notice(line)
+
                 def save(row):
                     row['批次'] = batch
                     row['批次被中断'] = interrupted
@@ -382,7 +497,12 @@ def dispatch(jobs, cfg, parallel, limit):
                     journal.flush()
                     os.fsync(journal.fileno())
                     rows.append(row)
+                    counts[row['状态']] += 1
+
+                progress({})
                 while pending or running:
+                    # 只保留本次实际命中的排队分支，未检查的候选不推测原因。
+                    waits = {}
                     # 先结算完成项以释放并行槽与家锁；回执坏了也必须记录失败并继续。
                     for active in list(running):
                         process, job, start, before, family_fd = active
@@ -417,6 +537,7 @@ def dispatch(jobs, cfg, parallel, limit):
                             save(new_row(job, '额度跳过', quota_stop))
                             continue
                         if len(running) >= parallel:
+                            waits.setdefault('并行槽已满', job)
                             break
                         family_fd, before = None, None
                         if job['工人'] == 'opencode':
@@ -424,6 +545,7 @@ def dispatch(jobs, cfg, parallel, limit):
                             # 运行列表负责本批互斥，文件锁负责跨批互斥，避免重复取同一把锁。
                             if any(item[1]['工人'] == 'opencode' and
                                    item[1]['模型'].split('/')[0] == family for item in running):
+                                waits.setdefault('本批 OpenCode 同家串行', job)
                                 continue
                             try:
                                 family_fd = provider_lock(parent, family)
@@ -434,6 +556,17 @@ def dispatch(jobs, cfg, parallel, limit):
                                 save(row)
                                 continue
                             if family_fd is None:
+                                waits.setdefault('OpenCode 提供方锁忙', job)
+                                continue
+                        elif job['工人'] == 'local':
+                            # 只在本批串行，防止同一时刻反复换入不同权重。
+                            if any(item[1]['工人'] == 'local' for item in running):
+                                waits.setdefault('本批本地模型串行', job)
+                                continue
+                        elif job['工人'] == 'agy':
+                            # 同账号仅本批串行；不占 OpenCode 家锁，也不查询 Codex 额度。
+                            if any(item[1]['工人'] == 'agy' for item in running):
+                                waits.setdefault('本批 agy 串行', job)
                                 continue
                         else:
                             before = read_quota(cfg)
@@ -472,9 +605,16 @@ def dispatch(jobs, cfg, parallel, limit):
                             row = new_row(job, '失败', before)
                             row['错误'] = '启动失败（%s）' % type(exc).__name__
                             save(row)
+                            # 不回显异常原文，也不根据登记备注或其他 FileExistsError 推断占用。
+                            if interactive:
+                                reason = ('轮次在校验后被占用，请先核实原轮回执和交付，勿重复派发'
+                                          if getattr(exc, 'round_occupied', False) else '请核对原轮记录和批次日志')
+                                _notice('%s/%s 启动失败，%s' % (job['任务'], job['轮'], reason))
                         finally:
                             if family_fd is not None:
                                 os.close(family_fd)
+                    # 只在整轮调度完成后取快照，避免出队到启动或结算之间的计数缺口。
+                    progress(waits)
                     if running or pending:
                         time.sleep(0.05)
             info.update(结束时间=datetime.now(timezone.utc).isoformat(),
@@ -494,6 +634,49 @@ def dispatch(jobs, cfg, parallel, limit):
     return 130 if interrupted else int(any(row['状态'] != '完成' for row in rows))
 
 
+def windows_dispatch(jobs, cfg):
+    """Windows 只派本机文本任务，复用同一套锁、回执和批次格式。"""
+    from . import local
+    output = config.check_local_path(Path(cfg['work_dir']) / '运行时/派活')
+    output.mkdir(parents=True, exist_ok=True)
+    info = batch_info(jobs, 1, None)
+    batch = info['批次号']
+    sidecar = output / (batch + '.批次.json')
+    execution.write_json(sidecar, info)
+    rows, interrupted = [], False
+    with (output / (batch + '.jsonl')).open('x', encoding='utf-8', newline='\n') as journal:
+        for job in jobs:
+            started = time.monotonic()
+            row = new_row(job, '被中断' if interrupted else '失败')
+            if not interrupted:
+                try:
+                    note_start(job, cfg, batch)
+                    rc = local.main(['run', job['任务'], job['轮'], '--card', job['卡'],
+                                     '--model', job['模型'], '--timeout', str(job['超时'])])
+                    row['退出码'] = rc
+                    if rc == 130:
+                        interrupted = True
+                        row['状态'] = '被中断'
+                    receipt = read_receipt(job, cfg)
+                    row.update(用量=receipt.get('用量'), 回执状态=receipt.get('状态'))
+                    if rc == 0 and receipt.get('状态') == '执行完成':
+                        row['状态'] = '完成'
+                except (OSError, ValueError, ledger.LedgerError):
+                    row['错误'] = '本轮未启动或缺少有效回执'
+                except KeyboardInterrupt:
+                    row['状态'] = '被中断'
+                    interrupted = True
+            row['用时秒'] = round(time.monotonic() - started, 3)
+            rows.append(row)
+            journal.write(json.dumps(row, ensure_ascii=False) + '\n')
+            journal.flush()
+            os.fsync(journal.fileno())
+    info.update(结束时间=datetime.now(timezone.utc).isoformat(), 结束状态='被中断' if interrupted else '完成')
+    execution.write_json(sidecar, info)
+    print_summary(rows, batch, interrupted)
+    return 130 if interrupted else int(any(r['状态'] != '完成' for r in rows))
+
+
 def main(args=None):
     """帮助不加载配置；试跑只校验和展示计划，不查额度、不写备注、不建目录。"""
     parser = argparse.ArgumentParser(prog='aw dispatch', description='一次派一批；中文别名：aw 派活')
@@ -508,9 +691,14 @@ def main(args=None):
         cfg = config.load()
         queue_path = Path(options.queue)
         try:
-            queue_text = queue_path.read_text(encoding='utf-8')
+            queue_text = config.check_local_path(config._path(str(queue_path), '队列')).read_text(encoding='utf-8-sig')
         except FileNotFoundError as exc:
             print('队列文件不存在：%s' % (exc.filename or queue_path), file=sys.stderr)
+            if not options.dry_run:
+                validation_failed(None, cfg, options.parallel, options.limit)
+            return 2
+        except (ValueError, RuntimeError, OSError):
+            print('无法读取队列，请检查本地文件路径和 UTF-8 编码。', file=sys.stderr)
             if not options.dry_run:
                 validation_failed(None, cfg, options.parallel, options.limit)
             return 2
@@ -528,11 +716,16 @@ def main(args=None):
             print('整批未启动：\n' + '\n'.join(errors), file=sys.stderr)
             return 2
         if options.dry_run:
-            print('试跑：%d 件，并行 %d，Codex 周额度上限 %g%%；OpenCode 同家串行' % (
-                len(jobs), options.parallel, options.limit))
+            if os.name == 'nt':
+                print('试跑：%d 件，本地模型顺序执行' % len(jobs))
+            else:
+                print('试跑：%d 件，并行 %d，Codex 周额度上限 %g%%；OpenCode 同家串行' % (
+                    len(jobs), options.parallel, options.limit))
             for job in jobs:
                 print(json.dumps(job, ensure_ascii=False))
             return 0
+        if os.name == 'nt':
+            return windows_dispatch(jobs, cfg)
         return dispatch(jobs, cfg, options.parallel, options.limit)
     except (OSError, ValueError, ledger.LedgerError) as exc:
         filename = getattr(exc, 'filename', None)

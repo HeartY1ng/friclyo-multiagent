@@ -72,33 +72,46 @@ def create(template, task, title=None, round_name='r1'):
     # 单次替换避免标题中恰好出现的占位符被再次解释；其余待填空位原样保留。
     content = TOKENS.sub(lambda match: values[match[1]], source)
     directory = Path(cfg['cards_dir'])
-    target = directory / (task + '-' + round_name + '.txt')
+    target = config.check_local_path(directory / (task + '-' + round_name + '.txt'))
     directory.mkdir(parents=True, exist_ok=True)
-    # 先写同目录临时文件，再用硬链接原子发布；并发创建、目录和断链都算已占名。
+    # 先写同目录临时文件，再原子发布；并发创建、目录和断链都算已占名。
     fd, temporary = tempfile.mkstemp(prefix='.card-', dir=str(directory))
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as stream:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
         try:
-            os.link(temporary, target)
+            config.publish_new(temporary, target)
         except FileExistsError as exc:
             raise CardError('目标文件已存在，拒绝覆盖：' + str(target)) from exc
     finally:
-        Path(temporary).unlink()
+        Path(temporary).unlink(missing_ok=True)
     return target
 
 
 def main(args=None):
     # 子命令自己解析中英文参数，aw 总入口只负责分派。
-    parser = argparse.ArgumentParser(prog='aw card', description='从模板生成已开卡任务的待填写任务卡')
+    # 两级帮助共用填写指引。清单按模板职责列出，正文中的尖括号也可能是示例。
+    guide = '''先在账本开卡，接手旧任务沿用原编号。修复任务示例：
+  CARD=$(aw 卡 新建 修复 "$ID" --轮 "$ROUND")
+只生成待填草稿，成功时只输出路径。不覆盖已有文件，不改账本、不预留轮次、不派活。
+自动填入项目、任务号、轮次和标题。派活前按卡首清单补齐风险与执行、目标、输入、范围、验收和预算。
+  找bug：框架版本、文件清单和可靠性主题。
+  修复：报告临时编号与正式编号对照、复现测试、改动白名单和起点。
+  改动审查：候选版本、差异、审查轮次、文件范围和相关正式编号。
+  实验：出题、匿名审查、判分只选一个环节，写清比较项、指标和产物。
+第一次试跑见 docs/一张产品卡.md。通用产品卡按示例手写。'''
+    parser = argparse.ArgumentParser(prog='aw card', description='从模板生成已开卡任务的待填写任务卡',
+                                     epilog=guide, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
-    new = commands.add_parser('new', aliases=['新建'], help='新建任务卡，不覆盖已有文件')
+    new = commands.add_parser('new', aliases=['新建'], help='新建待填草稿，不覆盖已有文件',
+                              epilog=guide, formatter_class=argparse.RawDescriptionHelpFormatter)
     new.add_argument('template', type=template_name, help='找bug / 修复 / 改动审查 / 实验')
     new.add_argument('task', type=task_id, help='账本中已开卡的任务号')
     new.add_argument('--title', '--标题', type=single_line, help='默认使用账本标题')
-    new.add_argument('--round', '--轮', type=round_id, default='r1', dest='round_name')
+    new.add_argument('--round', '--轮', type=round_id, default='r1', dest='round_name',
+                      help='默认 r1，续办时用 aw ledger 下一轮 "$ID" 查询后显式指定')
     options = parser.parse_args(args)
     try:
         target = create(options.template, options.task, options.title, options.round_name)

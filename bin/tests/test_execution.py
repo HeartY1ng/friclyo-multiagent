@@ -348,6 +348,19 @@ while True: time.sleep(.1)
 
 
 class ProxyHandoffTests(unittest.TestCase):
+    def setUp(self):
+        # 交接只读本次合成配置并固定工作根；清理时先恢复环境，再删除临时目录。
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        config_path = root / 'config.json'
+        config_path.write_text('{}', encoding='utf-8')
+        environment = mock.patch.dict(os.environ, {
+            'FRCLYO_CONFIG': str(config_path), 'FRCLYO_HOME': str(root),
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+
     def test_key_only_crosses_pipe_not_argv_environment_or_files(self):
         from frclyo import keys
         key = 'FAKE-HANDOFF-KEY'
@@ -428,7 +441,7 @@ class PostprocessingTests(unittest.TestCase):
                 raise value
             return value
         def observe(*args, **kwargs):
-            self.assertEqual(kwargs['captured'], events)
+            self.assertEqual(kwargs['captured'], b'' if isinstance(events, Exception) else events)
             return 'ok' if kwargs['succeeded'] else 'unknown'
         with mock.patch.object(ex, 'safe_read', side_effect=read), \
              mock.patch.object(ex, 'atomic_write', side_effect=lambda p, d: writes.__setitem__(Path(p), d)), \
@@ -441,7 +454,9 @@ class PostprocessingTests(unittest.TestCase):
     def test_b14_final_receipt_keeps_project_for_both_workers(self):
         # 从可信 project.json 到最终回执；只测摘要函数会漏掉回执字段被删除。
         for worker, events in (('codex', b'{"type":"turn.completed"}\n'),
-                               ('opencode', b'{"type":"text","part":{"text":"OK"}}\n')):
+                               ('opencode', b'{"type":"step_start"}\n'
+                                b'{"type":"text","part":{"text":"OK"}}\n'
+                                b'{"type":"step_finish","part":{"reason":"stop"}}\n')):
             with self.subTest(worker=worker):
                 rc, receipt, _, _, _ = self.finalize(worker, events=events)
                 self.assertEqual(rc, 0)
@@ -503,14 +518,18 @@ class PostprocessingTests(unittest.TestCase):
         self.assertEqual(receipt['状态'], '超时')
 
     def test_opencode_result_comes_from_host_capture(self):
-        event = b'{"type":"text","part":{"text":"HOST"}}\n'
+        event = (b'{"type":"step_start"}\n'
+                 b'{"type":"text","part":{"text":"HOST"}}\n'
+                 b'{"type":"step_finish","part":{"reason":"stop"}}\n')
         rc, receipt, reads, writes, observed = self.finalize('opencode', result=None, events=event)
         self.assertEqual(rc, 0)
         self.assertEqual(writes[Path('/virtual/run/结果.txt')], b'HOST\n')
         self.assertEqual(receipt['网络'], {'放行': ['api.example.com:443'], '拒绝次数': 0})
 
     def test_configured_limit_applies_to_generated_result(self):
-        event = b'{"type":"text","part":{"text":"HOST"}}\n'
+        event = (b'{"type":"step_start"}\n'
+                 b'{"type":"text","part":{"text":"HOST"}}\n'
+                 b'{"type":"step_finish","part":{"reason":"stop"}}\n')
         with mock.patch.dict(os.environ, WORKER_RESULT_MAX_BYTES='4'):
             rc, receipt, reads, writes, observed = self.finalize('opencode', result=None, events=event)
         self.assertEqual(rc, 1)
@@ -519,11 +538,85 @@ class PostprocessingTests(unittest.TestCase):
             self.assertEqual(self.finalize('opencode', result=None, events=event)[0], 0)
 
     def test_opencode_rejected_result_is_not_overwritten_with_text(self):
-        event = b'{"type":"text","part":{"text":"HOST"}}\n'
+        event = (b'{"type":"step_start"}\n'
+                 b'{"type":"text","part":{"text":"HOST"}}\n'
+                 b'{"type":"step_finish","part":{"reason":"stop"}}\n')
         rc, receipt, reads, writes, observed = self.finalize('opencode', result=OSError('link'), events=event)
         self.assertEqual(rc, 1)
         self.assertEqual(receipt['状态'], '失败')
         self.assertNotIn(Path('/virtual/run/结果.txt'), writes)
+
+    def test_b165_last_finish_reason_controls_completion_without_token_dependency(self):
+        def finish(reason, **extra):
+            return {'type': 'step_finish', 'part': dict(reason=reason, **extra)}
+        body = {'type': 'text', 'part': {'text': 'body'}}
+        for tail, expected in (
+            ([finish('stop')], ''),
+            ([finish('stop', tokens=None)], ''),
+            ([finish('stop', tokens={})], ''),
+            ([finish('length')], 'length'),
+            ([finish('tool-calls')], '停在工具调用中途'),
+            ([finish('tool-calls'), {'type': 'step_start'}, body, finish('stop')], ''),
+            ([finish('stop'), finish('length')], 'length'),
+            ([finish('stop'), finish('tool-calls')], '停在工具调用中途'),
+            ([finish('stop'), {'type': 'step_start'}], '未收尾'),
+            ([finish('stop'), {'type': 'tool_use'}], '未收尾'),
+            ([finish('stop'), body], '未收尾'),
+            ([], '缺少 step_finish'),
+            ([finish(None)], '结束原因'),
+            ([finish('content-filter')], '结束原因'),
+            ([finish(['stop'])], '结束原因'),
+            ([finish('stop'), {'type': 'step_finish', 'part': 'bad'}], '结束原因'),
+            ([finish('stop'), {'type': 'step_finish', 'part': {}}], '结束原因'),
+        ):
+            with self.subTest(tail=tail):
+                raw = b''.join((json.dumps(e) + '\n').encode() for e in [{'type': 'step_start'}, body] + tail)
+                rc, receipt, _, _, _ = self.finalize('opencode', result=None, events=raw)
+                self.assertEqual(rc, 1 if expected else 0)
+                self.assertEqual(receipt['状态'], '失败' if expected else '执行完成')
+                self.assertEqual(receipt['模型可用性'], 'unknown' if expected else 'ok')
+                if expected:
+                    self.assertIn(expected, ' '.join(receipt['错误']))
+                else:
+                    self.assertEqual(receipt['错误'], [])
+
+    def test_b165_empty_result_cannot_succeed_even_with_stop(self):
+        stop = b'{"type":"step_finish","part":{"reason":"stop"}}\n'
+        for body in (None, b'', b' \t\n', '\u3000\n'.encode()):
+            with self.subTest(body=body):
+                rc, receipt, _, _, _ = self.finalize('opencode', result=body, events=b'{"type":"step_start"}\n' + stop)
+                self.assertEqual((rc, receipt['状态']), (1, '失败'))
+                self.assertIn('结果为空', ' '.join(receipt['错误']))
+        # 最后一条空正文不能被忽略而复用之前的正文/工人结果文件。
+        for text in ('', ' \t\n', '\u3000'):
+            events = [dict(type='step_start'), dict(type='text', part=dict(text='old body')),
+                      dict(type='step_finish', part=dict(reason='tool-calls')),
+                      dict(type='step_start'),
+                      dict(type='text', part=dict(text=text))]
+            raw = b''.join((json.dumps(e) + '\n').encode() for e in events) + stop
+            rc, receipt, _, writes, _ = self.finalize('opencode', result=b'old file', events=raw)
+            self.assertEqual(rc, 1)
+            self.assertIn('结果为空', ' '.join(receipt['错误']))
+            self.assertEqual(writes[Path('/virtual/run/结果.txt')], b'\n')
+
+    def test_b165_absent_events_do_not_reuse_nonempty_result_as_success(self):
+        for events in (b'', b'not json\n', b'[]\n', FileNotFoundError('events.jsonl')):
+            with self.subTest(events=events):
+                rc, receipt, _, _, _ = self.finalize('opencode', result=b'body', events=events)
+                self.assertEqual((rc, receipt['状态']), (1, '失败'))
+                self.assertTrue(receipt['错误'])
+                self.assertEqual(receipt['模型可用性'], 'unknown')
+
+    def test_b165_stop_does_not_override_nonzero_exit_or_timeout(self):
+        raw = (b'{"type":"step_start"}\n'
+               b'{"type":"text","part":{"text":"body"}}\n'
+               b'{"type":"step_finish","part":{"reason":"stop"}}\n')
+        for timed_out, expected in ((False, 7), (True, 124)):
+            rc, receipt, _, _, _ = self.finalize('opencode', events=raw,
+                                               fallback=7, timed_out=timed_out)
+            self.assertEqual(rc, expected)
+            self.assertEqual(receipt['状态'], '超时' if timed_out else '失败')
+            self.assertIn('非零退出', ' '.join(receipt['错误']))
 
 
 class OpenCodeReceiptTests(unittest.TestCase):
@@ -575,7 +668,8 @@ class OpenCodeReceiptTests(unittest.TestCase):
         # 坏 UTF-8 和 JSON 代理码点用量键均可落盘；同名文字转义键不能碰撞丢数。
         for key in (b'output\xff', b'output\\ud800'):
             with self.subTest(key=key):
-                raw = (b'{"type":"text","part":{"text":"OK"}}\n'
+                raw = (b'{"type":"step_start"}\n'
+                       b'{"type":"text","part":{"text":"OK"}}\n'
                        b'{"type":"step_finish","part":{"tokens":{"input":1,"' + key +
                        b'":2,"output\\\\udcff":3}}}\n')
                 rc, receipt, succeeded = self.finish(raw, child_rc=0 if b'\xff' in key else 1)
@@ -613,7 +707,8 @@ class OpenCodeReceiptTests(unittest.TestCase):
         # 单字节、截断和非法代理编码均须失败；最后正文保持原始字节，不替换成 U+FFFD。
         for invalid in (b'\xff', b'\xe4\xb8', b'\xed\xa0\x80'):
             with self.subTest(invalid=invalid):
-                raw = (b'{"type":"text","part":{"text":"earlier valid text"}}\n'
+                raw = (b'{"type":"step_start"}\n'
+                       b'{"type":"text","part":{"text":"earlier valid text"}}\n'
                        b'{"type":"text","part":{"text":"amount=' + invalid + b'"}}\n'
                        b'{"type":"step_finish","part":{"reason":"stop","tokens":{"output":1}}}\n')
                 rc, receipt, succeeded = self.finish(raw)
@@ -625,7 +720,9 @@ class OpenCodeReceiptTests(unittest.TestCase):
 
     def test_valid_unicode_including_replacement_character_remains_successful(self):
         # 合法中文、emoji 和显式 U+FFFD 都是正常正文，不能误判成编码错误。
-        raw = (json.dumps({'type': 'text', 'part': {'text': '中文🙂�'}}, ensure_ascii=False) + '\n').encode()
+        raw = b'{"type":"step_start"}\n'
+        raw += (json.dumps({'type': 'text', 'part': {'text': '中文🙂�'}}, ensure_ascii=False) + '\n').encode()
+        raw += b'{"type":"step_finish","part":{"reason":"stop"}}\n'
         rc, receipt, succeeded = self.finish(raw)
         self.assertEqual(rc, 0)
         self.assertEqual(receipt['状态'], '执行完成')
@@ -633,11 +730,29 @@ class OpenCodeReceiptTests(unittest.TestCase):
         self.assertTrue(succeeded)
         self.assertEqual((self.run / '结果.txt').read_bytes(), '中文🙂�\n'.encode())
 
+    def test_b165_failure_receipts_preserve_partial_result_and_exit_reason(self):
+        # 真实落盘并核对两份回执；失败仍保留部分结果的 hash 与捕获字节。
+        import hashlib
+        for reason, child_rc, expected in (('length', 0, 'length'),
+                                            ('tool-calls', 0, '停在工具调用中途'),
+                                            ('stop', 9, '非零退出')):
+            raw = b'{"type":"step_start"}\n{"type":"text","part":{"text":"partial"}}\n'
+            raw += (json.dumps(dict(type='step_finish', part=dict(reason=reason))) + '\n').encode()
+            rc, receipt, succeeded = self.finish(raw, child_rc)
+            self.assertEqual(rc, child_rc or 1)
+            self.assertEqual(receipt['状态'], '失败')
+            self.assertIn(expected, ' '.join(receipt['错误']))
+            self.assertEqual(receipt['结果sha256'], hashlib.sha256(b'partial\n').hexdigest())
+            self.assertEqual((self.run / '结果.txt').read_bytes(), b'partial\n')
+            self.assertFalse(succeeded)
+
     def test_b70_nested_cache_usage_accumulates_across_steps(self):
         # 原复现约定：两步嵌套缓存读写分别累计到 300/50，其余用量保持原值。
         events = [
+            {'type': 'step_start'},
             {'type': 'step_finish', 'part': {'reason': 'tool-calls', 'tokens': {
                 'input': 10, 'output': 2, 'reasoning': 1, 'cache': {'read': 100, 'write': 20}}}},
+            {'type': 'step_start'},
             {'type': 'text', 'part': {'text': 'OK'}},
             {'type': 'step_finish', 'part': {'reason': 'stop', 'tokens': {
                 'input': 3, 'output': 4, 'reasoning': 2, 'cache': {'read': 200, 'write': 30}}}}]
@@ -650,10 +765,11 @@ class OpenCodeReceiptTests(unittest.TestCase):
 
     def test_b70_missing_cache_and_zero_counts(self):
         # 没有缓存和零计数均合法；只读、只写的步各自累计，不互相覆盖。
-        events = [{'type': 'text', 'part': {'text': 'OK'}}]
+        events = []
         for tokens in ({'input': 1}, {'cache': {'read': 0}}, {'cache': {'write': 0}},
                        {'cache': {'read': 5}}, {'cache': {'write': 2}}):
-            events.append({'type': 'step_finish', 'part': {'tokens': tokens}})
+            events.extend([{'type': 'step_start'}, {'type': 'text', 'part': {'text': 'OK'}}])
+            events.append({'type': 'step_finish', 'part': {'reason': 'stop', 'tokens': tokens}})
         raw = b''.join((json.dumps(event) + '\n').encode() for event in events)
         rc, receipt, succeeded = self.finish(raw)
         self.assertEqual(rc, 0)

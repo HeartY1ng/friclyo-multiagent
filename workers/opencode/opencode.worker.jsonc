@@ -46,7 +46,7 @@
     // Kimi（Moonshot 开放平台，国内）：k3 综合强，k2.7-code 偏编程（只能开思考）
     "moonshotai-cn": {
       "options": { "baseURL": "https://api.moonshot.cn/v1", "apiKey": "{env:KIMI_CN_API_KEY}" },
-      "whitelist": ["kimi-k3", "kimi-k2.7-code", "kimi-k2.6"]
+      "whitelist": ["kimi-k3", "kimi-k3.1-pro", "kimi-k2.7-code", "kimi-k2.6"]
     },
     // 小米 MiMo：内置的 low/medium/high 会发 MiMo 可能不认的参数，所以禁掉，改用 think / nothink
     "xiaomi": {

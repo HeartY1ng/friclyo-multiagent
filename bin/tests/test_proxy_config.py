@@ -116,7 +116,21 @@ class RouteConfigTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 worker.local_config('{}', 'deepseek', port)
 
+    def isolate_handoff_config(self):
+        # 交接只读本次合成配置并固定工作根；清理时先恢复环境，再删除临时目录。
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        config_path = root / 'config.json'
+        config_path.write_text('{}', encoding='utf-8')
+        environment = mock.patch.dict(execution.os.environ, {
+            'FRCLYO_CONFIG': str(config_path), 'FRCLYO_HOME': str(root),
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+
     def test_xiaomi_auth_is_confirmed_and_reaches_key_handoff(self):
+        self.isolate_handoff_config()
         from frclyo import keys
         self.assertEqual(worker.PROXY_ROUTES['xiaomi'],
                          ('api.xiaomimimo.com', '/v1', 'Authorization', 'Bearer '))
@@ -133,6 +147,7 @@ class RouteConfigTests(unittest.TestCase):
         self.assertNotIn('FAKE-XIAOMI-KEY', repr(execute.call_args))
 
     def test_zai_coding_plan_auth_is_confirmed_and_reaches_key_handoff(self):
+        self.isolate_handoff_config()
         from frclyo import keys
         self.assertEqual(worker.PROXY_ROUTES['zai-coding-plan'],
                          ('api.z.ai', '/api/coding/paas/v4', 'Authorization', 'Bearer '))
@@ -149,6 +164,7 @@ class RouteConfigTests(unittest.TestCase):
         self.assertNotIn('FAKE-XIAOMI-KEY', repr(execute.call_args))
 
     def test_zhipuai_auth_is_confirmed_and_reaches_key_handoff(self):
+        self.isolate_handoff_config()
         from frclyo import keys
         self.assertEqual(worker.PROXY_ROUTES['zhipuai'],
                          ('open.bigmodel.cn', '/api/paas/v4', 'Authorization', 'Bearer '))
@@ -165,6 +181,7 @@ class RouteConfigTests(unittest.TestCase):
         self.assertNotIn('FAKE-ZHIPUAI-KEY', repr(execute.call_args))
 
     def test_none_key_stops_before_proxy_or_worker_without_fallback(self):
+        self.isolate_handoff_config()
         from frclyo import keys
         with mock.patch.object(keys, 'get_key', return_value=None) as get_key, \
              mock.patch.dict(execution.os.environ, DEEPSEEK_API_KEY='ENV-SENTINEL'), \

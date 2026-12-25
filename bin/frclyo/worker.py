@@ -51,6 +51,15 @@ def worker_environment(source=None):
     return result
 
 
+def agy_environment(source=None):
+    """保留宿主 HOME 以维持登录；只去掉密钥类名字，不限制 agy 功能。"""
+    source = os.environ if source is None else source
+    # 代理变量保留：本机要经代理才能连上 Google，agy 只连自家 Google 接口，
+    # 属于偏好里的"本家模型接口"；去掉代理会让 agy 直接连不上。
+    return {name: value for name, value in source.items()
+            if not any(word in name.upper() for word in ('KEY', 'SECRET', 'TOKEN'))}
+
+
 def sensitive_paths(cfg):
     """配置、Codex 登录目录和兼容凭据文件搬家后也必须显式禁读。"""
     paths = [str(config.config_file()),
@@ -184,6 +193,16 @@ def main():
             print(json.dumps({"root": cfg["work_dir"], "deliver": cfg["deliver_dir"], "runtime": cfg["runtime_dir"],
                               "proxy": cfg["codex"]["proxy"], "fast": cfg["codex"]["default_fast"],
                               "sensitive": json.dumps(sensitive_paths(cfg), ensure_ascii=False)}))
+        elif mode == "agy":
+            # agy 仅取布局和敏感路径；不准备 OpenCode 快照、代理或私有 HOME。
+            from .models import agy_path
+            cfg = config.ensure_layout()
+            path = agy_path(cfg)
+            if not path:
+                print("找不到 agy；请配置 agy.path、加入 PATH 或安装到 ~/.gemini/bin/agy", file=sys.stderr)
+                return 2
+            print(json.dumps({"root": cfg["work_dir"], "deliver": cfg["deliver_dir"],
+                              "path": path, "sensitive": sensitive_paths(cfg)}, ensure_ascii=False))
         elif mode == "opencode":
             print(json.dumps(prepare(sys.argv[2]), ensure_ascii=False))
         else:

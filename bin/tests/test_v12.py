@@ -208,7 +208,8 @@ class Interfaces(unittest.TestCase):
 
     def test_audit_contract_and_cli_empty_and_bad_ledger(self):
         result = audit.check()
-        self.assertEqual(set(result), {'时间', '核对卡数', '问题', '提醒'})
+        self.assertEqual(set(result), {'时间', '核对卡数', '问题', '提醒', '豁免卡'})
+        self.assertEqual(result['豁免卡'], [])
         self.assertIsInstance(result['时间'], float)
         self.assertEqual(result['核对卡数'], 0)
         self.assertEqual(result['问题'], [])
@@ -219,6 +220,7 @@ class Interfaces(unittest.TestCase):
         proc = subprocess.run([sys.executable, '-B', '-m', 'frclyo.audit'], env=dict(os.environ, PYTHONPATH=str(BIN)), capture_output=True, text=True)
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(len(json.loads(proc.stdout)['问题']), 1)
+        self.assertEqual(json.loads(proc.stdout)['豁免卡'], [])
 
 
 if __name__ == '__main__':

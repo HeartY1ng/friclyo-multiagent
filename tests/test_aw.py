@@ -1,4 +1,5 @@
 # 跨模块离线测试：假 HOME、假 CLI、假工人，不调用模型、钥匙串或 launchd。
+import ast
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -35,6 +36,44 @@ def snapshot(home):
         relative = str(path.relative_to(home))
         result[relative] = ('link', os.readlink(path)) if path.is_symlink() else ('directory',) if path.is_dir() else ('file', path.read_bytes())
     return result
+
+
+class DemoPreparationTests(unittest.TestCase):
+    """只模拟可用候选。无需安装、检查本机凭据或启动演示。"""
+
+    def test_three_pairs_and_same_provider_limit(self):
+        # 与现有用例共用入口加载器，隔离它添加的模块搜索路径。
+        with mock.patch.object(sys, 'path', sys.path[:]):
+            aw = load_aw(SOURCE / 'bin/aw')
+        first, same, other = [dict(worker='opencode', model=name, level='') for name in
+                              ('provider-a/one', 'provider-a/two', 'provider-b/one')]
+        self.assertEqual(aw.choose_pair([CHOICE]), (CHOICE, CHOICE))
+        self.assertEqual(aw.choose_pair([first, CHOICE]), (CHOICE, first))
+        self.assertEqual(aw.choose_pair([first, same, other]), (first, other))
+        with self.assertRaisesRegex(aw.UserError, '第二家'):
+            aw.choose_pair([first, same])
+
+    def test_install_hint_matches_readme_step_two(self):
+        # 仅提取安装末尾打印的字符串，绝不运行安装函数。
+        tree = ast.parse((SOURCE / 'bin/aw').read_text(encoding='utf-8'))
+        install = next(node for node in tree.body
+                       if isinstance(node, ast.FunctionDef) and node.name == 'install')
+        call = install.body[-2].value
+        self.assertEqual(call.func.id, 'print')
+        hint = ast.literal_eval(call.args[0])
+        readme = (SOURCE / 'README.md').read_text(encoding='utf-8')
+        step = readme.split('## 三步上手', 1)[1].split('\n2. ', 1)[1].split('\n3. ', 1)[0]
+        # 两处须同时说明三种组合，登记命令只出现在条件明确的示例里。
+        for text in (hint, step.replace('`', '')):
+            self.assertIn('只有 Codex 时，登录后可派两位工人，无需另备 API', text)
+            self.assertIn('优先混用。需要已登录的 Codex 和一家可用的 OpenCode 提供商', text)
+            self.assertIn('只有 OpenCode 时，需要两家不同的可用提供商', text)
+            self.assertIn('同一家提供商的两个模型不够', text)
+            self.assertIn('仅当所选 OpenCode 提供商还缺凭据时，才需登记 API。以 DeepSeek 为例，运行 aw key add deepseek', text)
+            self.assertEqual(text.count('aw key add deepseek'), 1)
+            self.assertIn('docs/一张产品卡.md', text)
+            self.assertIn('无需先运行演示', text)
+        self.assertIn('aw demo', hint)
 
 
 class AwTests(unittest.TestCase):
@@ -83,9 +122,18 @@ class AwTests(unittest.TestCase):
         os.environ.pop('CODEX_HOME', None)
         self.old_path = list(sys.path)
         self.addCleanup(lambda: sys.path.__setitem__(slice(None), self.old_path))
-        for name in list(sys.modules):
-            if name == 'frclyo' or name.startswith('frclyo.'):
+        # 临时仓库会在用例结束后删除，不能让后续测试导入已经删除的包。
+        def loaded():
+            return {k: v for k, v in sys.modules.copy().items()
+                    if k == 'frclyo' or k.startswith('frclyo.')}
+        previous = loaded()
+        def restore():
+            for name in loaded():
                 del sys.modules[name]
+            sys.modules.update(previous)
+        self.addCleanup(restore)
+        for name in previous:
+            del sys.modules[name]
         self.aw = load_aw(self.repo / 'bin/aw')
         port_patch = mock.patch.object(self.aw, 'port_open', return_value=True)
         port_patch.start()

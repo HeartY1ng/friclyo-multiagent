@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""宿主认证反向代理；固定 HTTPS 上游，stdin 收 key，不提供 CONNECT 或上游覆盖开关。"""
+"""宿主认证反向代理；固定 HTTPS 目的地，stdin 收 key，客户端不能发 CONNECT。"""
 import argparse
 import datetime
 import http.client
@@ -21,6 +21,7 @@ from pathlib import Path
 # 路由集中定义在 worker，生产 CLI 只能选择已定义的一家，不能传 URL/认证格式。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from frclyo.worker import PROXY_ROUTES
+from frclyo.config import loopback_http_proxy
 
 MAX_HEADER = 16384
 MAX_REQUEST = 16 * 1024 * 1024
@@ -31,6 +32,11 @@ RESPONSE_SECONDS = 600
 IDLE_SECONDS = 300  # 等上游第一个字节的上限：长上下文、先思考的模型（如 GLM）可能超过 30 秒才开口
 MAX_KEY = 4095
 TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+# 只给这五个固定官方域名使用本机隧道；不能随提供方配置自动扩大范围。
+CONNECT_HOSTS = frozenset(('api.deepseek.com', 'api.moonshot.cn', 'api.xiaomimimo.com',
+                           'api.z.ai', 'open.bigmodel.cn'))
+CONNECT_MAX_HEADER = 16384
+CONNECT_SECONDS = 10
 # 只发送模型调用所需头部；未知认证、Cookie、转发头和 hop-by-hop 均不透传。
 REQUEST_HEADERS = frozenset(('content-type', 'accept', 'user-agent'))
 RESPONSE_HEADERS = frozenset(('content-type', 'retry-after', 'x-request-id'))
@@ -52,6 +58,51 @@ def direct_connect(host, port):
     raise OSError('上游连接失败')
 
 
+def tunnel_connect(host, endpoint):
+    """对已校验的回环 IP 拨号；CONNECT 失败直接抛错，绝不改走直连。"""
+    address, port = endpoint
+    raw = socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        # TCP、发送和整个头部共用截止时间，慢速逐字节响应也不能无限续期。
+        deadline = time.monotonic() + CONNECT_SECONDS
+        def remaining():
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise TimeoutError('上游隧道超时')
+            raw.settimeout(seconds)
+        remaining()
+        raw.connect((address, port))
+        remaining()
+        raw.sendall(('CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n' % (host, host)).encode('ascii'))
+        # 逐字节读取有界头部，不用缓冲文件，保证隧道数据不会被预读后丢失。
+        header = bytearray()
+        while not header.endswith(b'\r\n\r\n'):
+            if len(header) >= CONNECT_MAX_HEADER:
+                raise OSError('上游隧道响应头过长')
+            remaining()
+            block = raw.recv(1)
+            if not block:
+                raise OSError('上游隧道提前断开')
+            header.extend(block)
+        # 严格校验状态行和头部语法；只接受最终 2xx，不接受中间响应或畸形头。
+        lines = bytes(header[:-4]).decode('latin-1').split('\r\n')
+        # RFC 9112 允许原因短语含 HTAB；状态码两侧仍只接受空格。
+        status = re.fullmatch(r'HTTP/1\.[01] ([0-9]{3}) [\t\x20-\x7e\x80-\xff]*', lines[0])
+        if status is None or not 200 <= int(status.group(1)) < 300:
+            raise OSError('上游隧道响应无效')
+        for line in lines[1:]:
+            name, separator, value = line.partition(':')
+            if not separator or not TOKEN.fullmatch(name) or any(
+                    ord(c) < 32 and c != '\t' or ord(c) == 127 for c in value):
+                raise OSError('上游隧道响应头无效')
+        # TLS 握手沿用原直连 socket 的十秒时限，后续响应时限仍由 Handler 设置。
+        raw.settimeout(10)
+        return raw
+    except BaseException:
+        raw.close()
+        raise
+
+
 class FinalResponse(http.client.HTTPResponse):
     def _read_status(self):
         # 在同一缓冲流里丢弃中间响应；不要重新 makefile 丢失预读的最终响应。
@@ -68,10 +119,13 @@ class FinalResponse(http.client.HTTPResponse):
 
 class HTTPSConnection(http.client.HTTPSConnection):
     response_class = FinalResponse
+    loopback_proxy = None  # 每个连接独立设置；默认仍走原来的公网 IP 检查。
 
     def connect(self):
-        # 默认信任库 + hostname 校验；只对检查过的 IP 拨号，SNI 用固定官方主机。
-        raw = direct_connect(self.host, 443)
+        # 默认信任库 + hostname 校验；直连检查公网 IP，隧道只给固定名单，SNI 始终用官方主机。
+        raw = (tunnel_connect(self.host, self.loopback_proxy)
+               if self.loopback_proxy is not None and self.host in CONNECT_HOSTS
+               else direct_connect(self.host, 443))
         try:
             self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
         except BaseException:
@@ -100,7 +154,9 @@ class Proxy(socketserver.ThreadingTCPServer):
     block_on_close = False
     allow_reuse_address = False
 
-    def __init__(self, provider, key, log_path):
+    def __init__(self, provider, key, log_path, loopback_proxy=''):
+        # 代理进程再次校验参数；非法值仅提示并保持直连，不接受任意上游 URL。
+        self.loopback_proxy = loopback_http_proxy(loopback_proxy)
         self.host, self.prefix, self.auth_header, self.auth_prefix = PROXY_ROUTES[provider]
         self.mount = "/" + provider
         self.key = key
@@ -285,6 +341,9 @@ class Handler(socketserver.BaseRequestHandler):
             timer.daemon = True
             timer.start()
             upstream = open_upstream(self.server.host)
+            # 测试替身可能没有该字段；未配置时保持原拨号对象与原调用方式。
+            if getattr(self.server, 'loopback_proxy', None) is not None:
+                upstream.loopback_proxy = self.server.loopback_proxy
             upstream.connect()
             upstream_socket = upstream.sock
             with self.server.lock:
@@ -399,6 +458,8 @@ def main():
     parser.add_argument('--provider', choices=tuple(PROXY_ROUTES), required=True)
     parser.add_argument('--log', required=True)
     parser.add_argument('--parent-pid', type=int, default=os.getppid())
+    # 参数仅选本机 HTTP 隧道端点，不能改变固定官方目的地主机。
+    parser.add_argument('--loopback-http-proxy', default='')
     args = parser.parse_args()
     try:
         if args.parent_pid <= 1 or os.getppid() != args.parent_pid:
@@ -418,7 +479,7 @@ def main():
         key = read_key(io.BytesIO(raw))
         del raw
         sys.stdin.close()
-        proxy = Proxy(args.provider, key, args.log)
+        proxy = Proxy(args.provider, key, args.log, args.loopback_http_proxy)
         del key
     except Exception:
         print('代理启动失败：检查凭据管道、提供方和私有日志目录', file=sys.stderr)

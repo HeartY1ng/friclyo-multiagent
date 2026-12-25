@@ -108,7 +108,9 @@ try:
 except OSError as exc:
     checks['udp'] = exc.errno in (errno.EPERM, errno.EACCES)
 (run / 'probe-result.json').write_text(json.dumps(checks))
+print(json.dumps({'type': 'step_start'}), flush=True)
 print(json.dumps({'type': 'text', 'part': {'text': 'PROXY_PROBE_COMPLETE'}}), flush=True)
+print(json.dumps({'type': 'step_finish', 'part': {'reason': 'stop'}}), flush=True)
 '''
 
 

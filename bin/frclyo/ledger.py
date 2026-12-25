@@ -3,7 +3,6 @@
 """本地追加账本：编号与状态共用这一份逻辑，供命令行、看板、日审读取。"""
 import argparse
 import contextlib
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -15,6 +14,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from . import config
+from .portable_lock import locked
 
 # 编号最多两层；序号至少两位，超过 99 后自然增长，不截断或回绕。
 TASK_ID = re.compile(r"^([A-Z]{2})-(\d{8})-(\d{2,})(?:-([A-Z])([1-9]\d*)?)?$")
@@ -52,7 +52,7 @@ def guard(path, write=False):
     真正的事务锁仍是 .账本.lock 目录。文件锁在进程死亡时由系统释放，
     不会再产生一个需要手动回收的死锁。只读消费者绝不创建文件。
     """
-    gate = Path(path).parent / ".账本.guard"
+    gate = config.check_local_path(config.check_local_path(path).parent / ".账本.guard")
     try:
         fh = open(gate, "a+b" if write else "rb")
     except FileNotFoundError:
@@ -60,18 +60,14 @@ def guard(path, write=False):
             raise
         yield
         return
-    with fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX if write else fcntl.LOCK_SH)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    with fh, locked(fh, write=write):
+        yield
 
 
 class LedgerLock:
     """mkdir 成功者才可分配编号；超 30 秒可回收，旧持有者不能继续写。"""
     def __init__(self, path):
-        self.path = Path(path)
+        self.path = config.check_local_path(path)
         self.directory = self.path.parent / ".账本.lock"
         self.token = uuid.uuid4().hex
 
@@ -80,6 +76,7 @@ class LedgerLock:
         deadline = time.monotonic() + 40
         while True:
             with guard(self.path, write=True):
+                config.check_local_path(self.directory)
                 try:
                     self.directory.mkdir()
                 except FileExistsError:
@@ -90,7 +87,8 @@ class LedgerLock:
                         continue
                 else:
                     try:
-                        (self.directory / "持有者").write_text(self.token, encoding="utf-8")
+                        owner = config.check_local_path(self.directory / "持有者")
+                        owner.write_text(self.token, encoding="utf-8")
                     except BaseException:
                         shutil.rmtree(self.directory)
                         raise
@@ -102,7 +100,8 @@ class LedgerLock:
     def owns(self):
         """回收后旧进程醒来时，用随机令牌发现自己已经失去锁。"""
         try:
-            return (self.directory / "持有者").read_text(encoding="utf-8") == self.token
+            owner = config.check_local_path(self.directory / "持有者")
+            return owner.read_text(encoding="utf-8") == self.token
         except FileNotFoundError:
             return False
 
@@ -116,7 +115,9 @@ class LedgerLock:
                 raise LedgerError("账本锁已过期，本次没有追加；请重试")
             # O_APPEND 保证追加位置；处理短写，断电造成的坏尾行由读取校验明确报出。
             mode = os.O_RDWR if separate_tail else os.O_WRONLY
-            fd = os.open(str(self.path), mode | os.O_CREAT | os.O_APPEND, 0o600)
+            # Windows 显式用二进制模式，避免换行转换破坏短写重试和 LF 尾字节校验。
+            flags = mode | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+            fd = os.open(str(self.path), flags, 0o600)
             try:
                 # 表现记录允许保留坏行继续写；检查与补 LF 都在同一追加锁内。
                 # 账本仍由 read_events 严格校验，不自动修补其尾行。
@@ -255,9 +256,10 @@ def fold(events):
             card = cards[task].get("卡片文件")
             if isinstance(card, str) and card.startswith("runs/"):
                 relative = Path(card[5:])
-                if relative.is_absolute() or ".." in relative.parts:
+                if relative.anchor or ".." in relative.parts:
                     raise LedgerError("旧卡片路径含越界片段")
-                cards[task]["卡片文件"] = str(Path(config.path_of("cards_dir")) / relative)
+                old_path = Path(config.path_of("cards_dir")) / relative
+                cards[task]["卡片文件"] = str(config.check_local_path(old_path))
         elif task not in cards:
             raise LedgerError("账本第 %d 行任务未开卡：%s" % (number, task))
         c = cards[task]
@@ -329,7 +331,7 @@ def round_numbers(deliver, task):
     """只认实际 r数字 目录，按数值比较，r10 不会排在 r9 前面。"""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", task):
         raise LedgerError("任务号不合法")
-    directory = Path(deliver) / task
+    directory = config.check_local_path(Path(deliver) / task)
     try:
         return sorted((int(p.name[1:]), p.name) for p in directory.iterdir()
                       if re.fullmatch(r"r[0-9]+", p.name) and p.is_dir())
@@ -357,7 +359,7 @@ def occupied_round_numbers(deliver, task):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", task):
         raise LedgerError("任务号不合法")
     try:
-        return [int(p.name[1:]) for p in (Path(deliver) / task).iterdir()
+        return [int(p.name[1:]) for p in config.check_local_path(Path(deliver) / task).iterdir()
                 if re.fullmatch(r"r[0-9]+", p.name)]
     except FileNotFoundError:
         return []
@@ -373,20 +375,25 @@ def require_card(cards, task, active=False):
     return card
 
 
-def claim_round(run):
+def claim_round(run, *, require_active=False):
     """宿主占用新轮时恢复已收卡任务；下一轮查询仍只读，不预先恢复。
 
     目录占用和账本写入共用账本锁。恢复先于建目录：中断最多留下待处理卡，
     不会留下已沿用旧验收的新轮。已有轮次在写账本之前拒绝。
-    未登记的测试任务不凭空开卡。
+    未登记的测试任务不凭空开卡。require_active 限定只接受已登记的在办任务。
     """
     from .isolation import validate_run
     paths = Paths()
-    run = Path(run)
+    run = config.check_local_path(run)
     validate_run(config.root_dir(), run)
     task, round_id = run.parts[-2:]
     with LedgerLock(paths.ledger) as lock:
         cards = fold(read_events(paths.ledger))
+        # 先在同一把锁下重新核对任务，防止等待时刚好被卡住或收卡。
+        if require_active:
+            active = require_card(cards, task, active=True)
+            if active["状态"] != "开卡":
+                raise LedgerError("当前任务已卡住，请先恢复：" + task)
         if os.path.lexists(run):
             raise FileExistsError(str(run))
         card = cards.get(task)
@@ -420,13 +427,19 @@ def parser(prog="aw ledger"):
         s = sub.add_parser(chinese, aliases=[english])
         s.set_defaults(action=chinese)
         if chinese == "开卡":
-            for name in ("项目", "标题"):
-                s.add_argument("--" + name, required=True, type=nonempty)
-            for name in ("来源", "父", "派活人", "卡片"):
-                s.add_argument("--" + name, type=nonempty)
+            # 同一字段共用校验和存储，英文环境也能开卡，不改变旧账本格式。
+            s.add_argument("--项目", "--project", required=True, type=nonempty)
+            s.add_argument("--标题", "--title", required=True, type=nonempty)
+            s.add_argument("--来源", "--source", type=nonempty)
+            s.add_argument("--父", type=nonempty)
+            s.add_argument("--派活人", "--owner", type=nonempty)
+            s.add_argument("--卡片", type=nonempty)
         elif chinese == "列表":
             s.add_argument("--项目", type=nonempty)
-            s.add_argument("--在途", action="store_true")
+            # 列表只接受当前状态，恢复和备注是动作，未通过是结论。
+            s.add_argument("--状态", choices=("开卡", "卡住", "完成", "放弃"),
+                           help="按当前状态筛选，可与 --项目 合用。完成包含未通过")
+            s.add_argument("--在途", action="store_true", help="只看开卡和卡住的任务")
         else:
             s.add_argument("任务", type=nonempty)
             if chinese in ("卡住", "放弃", "备注", "回执例外"):
@@ -442,6 +455,9 @@ def main(argv=None, prog="aw ledger"):
     """开卡 stdout 严格只输出任务号；诊断全部走 stderr。"""
     command_parser = parser(prog)
     args = command_parser.parse_args(argv)
+    # 只拒绝互相矛盾的新组合，在读取路径和账本之前给出用法错误。
+    if args.action == "列表" and args.在途 and args.状态 in TERMINAL:
+        command_parser.error("--在途 不能与 --状态 %s 合用，请去掉 --在途 或选择开卡、卡住" % args.状态)
     if args.action == "开卡":
         source = args.来源 if args.来源 is not None else os.environ.get("AGENT_BRAIN")
         if not isinstance(source, str) or not re.fullmatch(r"[A-Z]{2}", source):
@@ -478,14 +494,22 @@ def main(argv=None, prog="aw ledger"):
                     print(warning, file=sys.stderr)
             else:
                 print("任务号\t项目\t状态\t标题\t派活人\t原因/摘要")
+                matched = False
                 for key, card in sorted(cards.items(), key=lambda kv: kv[1]["时间"]):
                     if args.项目 is not None and card["项目"] != args.项目:
                         continue
                     if args.在途 and card["状态"] in TERMINAL:
                         continue
+                    # 在拼接结论之前筛选折叠后的状态，沿用原排序和行格式。
+                    if args.状态 is not None and card["状态"] != args.状态:
+                        continue
+                    matched = True
                     state = card["状态"] + ("（%s）" % card["结论"] if card["结论"] else "")
                     values = [key, card["项目"], state, card["标题"], card["派活人"], card["原因"] or card["摘要"]]
                     print("\t".join(v.replace("\n", "\\n").replace("\t", "\\t") for v in values))
+                # 空筛选仍输出原表头并成功返回，未加筛选的空列表保持安静。
+                if not matched and (args.项目 is not None or args.在途 or args.状态 is not None):
+                    print("没有符合筛选条件的任务。", file=sys.stderr)
             return 0
         with LedgerLock(paths.ledger) as lock:
             events = read_events(paths.ledger)

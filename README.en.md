@@ -1,6 +1,16 @@
 # friclyo-multiagent
 
-**Prepare your APIs and agent frameworks locally. Pick what each task needs.**
+**Assign work to models and track tasks, results and usage on one local board.**
+
+### v0.4.0 · Start on your own computer
+
+- **Windows with Python 3.11+**. Extract the repository and double-click `check-local.cmd`. In PowerShell run `.\aw.cmd init`, then `.\aw.cmd board`. Open the printed loopback URL. Press Ctrl+C to stop.
+- **macOS with Python 3.9+**. Run `./bin/aw local doctor` or open `check-local.command`. The macOS setup below covers external workers and background services.
+- **Local models**. Reuse an existing Ollama, LM Studio or llama.cpp server. The check lists models without prompting, downloading or installing. To request one test reply, use `.\aw.cmd local doctor --server lmstudio --live --model "MODEL"` with a listed ID. On macOS replace `.\aw.cmd` with `./bin/aw`. A loopback service can forward requests upstream. Check its own settings before sharing private text.
+
+[Windows and local worker walkthrough (Chinese)](docs/windows-local.md). Windows supports the ledger, cards, local text workers, serial dispatch, handoff and a foreground chart board. External CLI worker sandboxes, Keychain, launchd and release tools remain macOS-only.
+
+[A product card, from opening to closing (Chinese)](docs/一张产品卡.md) · [Full brain manual (Chinese)](大脑手册.md)
 
 [中文](README.md) · [Changelog](CHANGELOG.en.md) · [Design notes (Chinese)](docs/思路.md) · [Case study (Chinese)](docs/案例/2026-10-13-切词实战.md)
 
@@ -8,12 +18,12 @@
 
 Build a local pool of models and agents. The coordinator chooses a framework, model, and reasoning level based on the task and how its output can be verified. It defines the contract, dispatches work, and checks results. Workers deliver artifacts; the board shows recorded state.
 
-**The first release supports macOS only, using Python 3.9+ standard libraries and system bash.** Coordinators: Claude Code and Codex. Workers: Codex and OpenCode, with API providers such as DeepSeek, Kimi, MiMo, and GLM (international coding subscription: Z.AI Coding Plan, `zai-coding-plan`; China pay-as-you-go: Zhipu AI, `zhipuai`) through OpenCode. Each model and reasoning configuration needs a real compatibility check.
+**The full macOS workflow uses Python 3.9+ standard libraries and system bash.** Coordinators: Claude Code and Codex. Workers: local, Codex, agy and OpenCode, with API providers such as DeepSeek, Kimi, MiMo, and GLM (international coding subscription: Z.AI Coding Plan, `zai-coding-plan`; China pay-as-you-go: Zhipu AI, `zhipuai`) through OpenCode. Each model and reasoning configuration needs a real compatibility check.
 
 ```text
 You → Coordinator (Claude or Codex) → Ledger
                                        ↓
-       Workers (Codex; OpenCode with DeepSeek / Kimi / MiMo / GLM (Z.AI Coding Plan / Zhipu AI))
+       Workers (local, Codex, agy, OpenCode with DeepSeek / Kimi / MiMo / GLM (Z.AI Coding Plan / Zhipu AI))
                                        ↓
                   Receipt → Acceptance checks → Board
 ```
@@ -24,9 +34,9 @@ The ledger records task IDs, rounds, and state. A finished process is distinct f
 
 1. **Define the contract before splitting work.** Specify interfaces, formats, file ownership, and malformed-input handling. Keep tightly coupled work together. Cognition describes how implicit decisions can conflict across agents; contracts are our engineering response to that problem. [Source: Don’t Build Multi-Agents](https://cognition.ai/blog/dont-build-multi-agents)
 2. **A worker's claim is not evidence. Check receipts and rerun verification.** Check contract compliance, decision consistency, and the complete pipeline. Compare bytes against a reference implementation when practical. MAST identifies task verification as a category of multi-agent failure; our receipts and three checks address that risk. [Source: MAST](https://arxiv.org/abs/2503.13657)
-3. **Make work traceable and reversible.** Keep task and progress ledgers, isolate execution rounds, and accept changes before merging them. Magentic-One informs the ledger design. Installation tracking, uninstall support, and rollback boundaries are our own design goals, not capabilities established by that paper. [Source: Magentic-One](https://arxiv.org/abs/2411.04468)
+3. **Make work traceable and reversible.** Keep the ledger, acceptance evidence and isolated execution rounds; add task/progress notes only when a complex, long-running project needs them. Accept changes before merging them. Magentic-One informs the ledger design. Installation tracking, uninstall support, and rollback boundaries are our own design goals, not capabilities established by that paper. [Source: Magentic-One](https://arxiv.org/abs/2411.04468)
 
-## Three steps to get started
+## Get started on macOS
 
 Install and log in to Codex, or prepare OpenCode and provider credentials. The parallel demo needs Codex (two workers are supported), Codex plus OpenCode, or two different OpenCode providers. The framework does not globally install CLIs or log in for you. Before first use of OpenCode, run `opencode models --refresh` outside the worker to populate its local model cache.
 
@@ -110,7 +120,7 @@ aw：本机多工人入口（中文/英文命令均可）
   aw 台账 追加 --改动 "…" --撤销 "…"            同上
   aw clean [--days N] [--yes]    清理收卡超过 N 天的私有目录；默认列出，删除另需确认
   aw merge <任务> <轮> --到 <开发版目录> [--基准 <目录>] [--试跑]  三方合并（中文：合并）
-  aw repro <任务> <轮> [--测试 名字] [--框架 输入|交付|路径] [--不套沙箱]  复现交付测试（中文：复现；英文选项：--test、--framework、--no-sandbox）
+  aw repro <任务> <轮> [--测试 名字] [--框架 输入|交付|路径] [--不套沙箱]  复现交付测试（无沙箱须同时加 --我已审阅测试代码；中文：复现；英文选项：--test、--framework、--no-sandbox、--i-have-reviewed-test-code）
   aw run codex|opencode …        原样传给执行脚本
   aw dispatch 队列.json [--并行 N] [--额度上限 P] [--试跑]  一次派一批（中文：派活）
   aw release [--paid|--migrate|--undo-migration] / rollback [版本] / versions（发布 / 回滚 / 版本）
@@ -207,18 +217,38 @@ A rejected normal invocation writes metadata only, with no item journal or worke
 aw repro <task> <round> --framework 输入
 aw repro <task> <round> --framework 交付
 aw repro <task> <round> --framework /path/to/development-tree
-aw repro <task> <round> --framework 交付 --no-sandbox
+aw repro <task> <round> --framework 交付 --no-sandbox --i-have-reviewed-test-code
 ```
 
 `--framework` (`--框架`) defaults to `输入`, selecting the round's original `输入/框架`. `交付` selects its delivered `交付/框架`. Any other value is a directory path, absolute or relative to the caller's working directory. The command copies the round's `输入/` and `交付/`; an explicitly selected path is also copied into `指定框架/` in the temporary directory. Tests run from the copies. Copies omit `.git` and `__pycache__`; other symlinks and special files remain rejected. A missing selected tree fails without falling back to the original tree.
 
 `FRCLYO_REPRO_ROOT` and all compatibility variables (`REVIEW_SOURCE`, `REVIEW_REPO`, `AW_REVIEW_REPO`, `REVIEW_FRAMEWORK`, `FRCLYO_REVIEW_ROOT`, `REPRO_FRAMEWORK`) point to the selected temporary framework copy. Tests must load from this variable; scripts that hardcode the original input path need adaptation. Output identifies the source tree. Delivery and explicit-path runs use the expectation “all tests should no longer reproduce”; exit 1 is labeled “仍复现” (still reproduced). An explicit directory path is treated as a fixed-version check even if it names the original input tree.
 
-By default, macOS `sandbox-exec` denies networking and permits writes only to the temporary copy and `/dev/null`. Only an explicit `--no-sandbox` (`--不套沙箱`) runs Python directly, after printing “测试代码将直接在本机运行” (test code will run directly on this machine). This mode has no network or filesystem sandbox imposed by this command; review the test code before using it. There is no automatic fallback when sandboxing fails. Copying, the clean child environment, the 300-second total timeout including the compatibility retry, interruption and descendant cleanup, and independent logs remain in place. TMPDIR must still be outside HOME and the original round.
+By default, macOS `sandbox-exec` denies networking and permits writes only to the temporary copy and `/dev/null`. Reads use a **denylist** with `(allow default)` so system loaders and tools can start. The following trees deny `file-read*` (contents, directory listings, extended attributes and metadata):
 
-Test exit 1 means reproduced; exit 0 means not reproduced; other exits mean a test error. Ordinary exception text, `FAIL`, and `ERROR` do not override exit status. The exception is a nonzero exit accompanied by a line ending in the `sandbox_apply: Operation not permitted` diagnostic, optionally prefixed with `sandbox-exec:`. The diagnostic may start the line or follow a colon, including the `AssertionError: … :` wrapper used by unittest for captured stderr. This is classified as “环境受限：沙箱不能嵌套” (environment restriction: nested sandboxing is unavailable), with a suggestion to explicitly rerun using `--no-sandbox` / `--不套沙箱`. It does not trigger the missing-module retry. The same text on exit 0 preserves success. Timeouts, launch failures, and unconfirmed process cleanup retain precedence as executor errors. Restricted, skipped, or unprepared tests do not prove a fix.
+| Read scope | Policy and reason |
+|---|---|
+| This resolved temporary copy | Read/write access for selected source, tests, inputs, private HOME and caches |
+| `/Users`, `/home`, `/private/var/root`, and the resolved caller HOME | Deny current and other users' files, including credentials and ordinary documents |
+| Configured data root (`$FRCLYO_HOME`) | Deny original data even when configured outside HOME; selected inputs are readable in the copy |
+| `/private/tmp`, `/private/var/tmp`, `/private/var/folders`, and the copy's temporary parent | Deny other temporary data and sibling copies; only this copy is excepted |
+| `/Volumes`, `/Library/Keychains` | Deny other mounted volumes and system keychain files |
+| Corresponding `/tmp`, `/var` aliases and `/System/Volumes/Data` paths | Apply equivalent denials and the same read exception for this copy |
+| Everything outside the denylist | Remains readable, including `/usr`, `/bin`, `/sbin`, `/System/Library`, Preboot, `/private/etc`, other `/Library` files and toolchains required by dyld, Python and Swift |
 
-`--test` (`--测试`) selects an exact test filename, optionally omitting `.py`. A missing `frclyo` module still triggers one compatibility retry from the copied `交付/`, within the same 300-second budget. Logs live under `$FRCLYO_HOME/运行时/复现/<task>-<round>/run-<unique-id>/`: `results.json` remains an array of test results; `run.json` records the source, temporary framework path, sandbox mode, and expectation. Complete output is retained in `<test filename>.attempt-N.log`; sandboxed runs additionally retain `sandbox.sb`.
+Ancestors of this copy inside denied trees allow metadata only for traversal and `getcwd`; their contents and extended attributes remain denied. This protects HOME's `.ssh`, `.codex`, `.claude`, `.hermes`, `.config`, `.aws`, `.gnupg`, `.netrc`, `Library/Keychains`, `AgentWork` and ordinary documents. Symlinks from the copy must not bypass the target's denial. Synthetic sentinel checks on the host must verify symlink and APFS enforcement; static rule checks are not kernel evidence. Custom secrets stored outside the denylist are not protected by this read policy.
+
+The child environment is built from scratch. PATH is fixed to `/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin`. HOME and CFFIXED_USER_HOME point to `.home` in the copy; XDG config/data/state stay there. XDG, Swift, Clang, SwiftPM, LLVM, npm and Node caches are precreated under the copy's `.cache`. TMPDIR/TMP/TEMP point to the copy. Host credentials, Python/Node injection variables, PATH, HOME and SDK settings are not inherited. DEVELOPER_DIR selects the installed fixed Xcode path or `/Library/Developer/CommandLineTools`; it does not discover arbitrary installations or install tools.
+
+The Python executable used to launch `aw` must resolve under the fixed tool roots: `/usr`, `/bin`, `/sbin`, `/System/Library`, `/Library/Developer`, `/Library/Frameworks`, or `/Applications/Xcode.app/Contents`. This admission list is separate from the read denylist. `/opt/homebrew`, user version managers and custom Xcode locations are not added to PATH or the admission list; being readable outside the denylist does not make an installation an approved or tested launcher. Node caches remain private, but arbitrary Node installations are not guaranteed to work.
+
+Direct host execution requires both `--no-sandbox --i-have-reviewed-test-code` (Chinese: `--不套沙箱 --我已审阅测试代码`). Missing confirmation is rejected with a suggestion to use the default sandbox; confirmation alone or abbreviated flags are rejected. Before file access or launch, stderr prints a prominent warning: “测试代码将以你的权限运行、可读你的文件、可联网” — test code will run with your permissions, can read your files, and can access the network. The flag records the caller's declaration, not an automated review. This mode imposes no network or filesystem sandbox; a clean HOME does not prevent access by absolute path. Sandbox failures never trigger automatic fallback.
+
+Both modes retain copying, the clean environment, a 300-second total timeout including the compatibility retry, interruption and descendant cleanup, and independent logs. TMPDIR must be outside HOME and the original round. These changes affect only reproduction, not Codex or OpenCode worker isolation.
+
+Test exit 1 means reproduced; exit 0 means not reproduced; other exits mean a test error. Ordinary exception text, `FAIL`, and `ERROR` do not override exit status. The exception is a nonzero exit accompanied by a line ending in the `sandbox_apply: Operation not permitted` diagnostic, optionally prefixed with `sandbox-exec:`. The diagnostic may start the line or follow a colon, including the `AssertionError: … :` wrapper used by unittest for captured stderr. This is classified as “环境受限：沙箱不能嵌套” (environment restriction: nested sandboxing is unavailable), with a suggestion to validate on a host where sandboxing works; if direct host execution is necessary, review the code and supply both `--no-sandbox --i-have-reviewed-test-code` (Chinese: `--不套沙箱 --我已审阅测试代码`). It does not trigger the missing-module retry. The same text on exit 0 preserves success. Timeouts, launch failures, and unconfirmed process cleanup retain precedence as executor errors. Restricted, skipped, or unprepared tests do not prove a fix.
+
+`--test` (`--测试`) selects an exact test filename, optionally omitting `.py`. A missing `frclyo` module still triggers one compatibility retry from the copied `交付/`, within the same 300-second budget. Logs live under `$FRCLYO_HOME/运行时/复现/<task>-<round>/run-<unique-id>/`: `results.json` remains an array of test results; `run.json` records the source, temporary framework path, sandbox mode, the `reviewed_tests` declaration, and expectation. Complete output is retained in `<test filename>.attempt-N.log`; sandboxed runs additionally retain `sandbox.sb`.
 
 The command returns 0 for completed collection, which may include reproduced or still-reproduced tests. It returns 1 for preparation errors, test errors, or environment restrictions, and 2 for invalid usage. Verify that every individual result is “没复现” (not reproduced) when checking a fix.
 
@@ -237,6 +267,8 @@ aw merge <task> <round> --to /path/to/development-tree --dry-run
 aw merge <task> <round> --to /path/to/development-tree
 ```
 
+External projects should use their own merge tools first. If this framework interface is needed, the host must preserve the pre-dispatch baseline and fingerprint, specify the delivered additions/changes/deletions, review every preview entry and confirm the destination has not changed before applying. There is no strict manifest switch today; `--only` still only warns.
+
 `aw merge` (Chinese alias:`aw 合并`) merges one worker's complete delivery into a development tree. The default base is `$FRCLYO_HOME/素材/<task>/框架/`; the worker tree is `$FRCLYO_HOME/交付/<task>/<round>/交付/框架/`. Preview with `--dry-run`. Permission handling is detailed below. Changes made on both sides use `git merge-file`. Conflicting files remain untouched, while other changes may still be applied. Changed Python and Shell files are syntax-checked; a failure rolls back the entire batch, including deletions.
 
 Repeat `--union <relative-file>` to explicitly keep both sides of textual conflicts in `.py`/`.sh` files or extensionless scripts with a recognized Python, bash, or sh shebang (including `bin/aw`), such as independently added test methods. Extensionless detection accepts a direct interpreter path or `/usr/bin/env` (including `-S`) for `python`, `python3`, `python3.N`, `bash`, and `sh`; Shell checks still use `bash -n` without executing the shebang interpreter. Worker deletions are listed but retained unless `--allow-delete` is given; development-side edits still cause conflicts. Repeat `--only 'bin/tests/*'` to warn about changes outside the stated scope. These patterns warn rather than filter. Exit status 1 can mean that nonconflicting files were applied: always read the report. Serialize merges to the same destination. Symlinks, special files, and automatic file/directory conversions are not supported.
@@ -248,6 +280,8 @@ Repeating `--union` for the same task, round, and delivery retains a conflict bl
 The bash/Python wrapper in `bin/aw` is recognized by its opening and closing boundaries, without requiring an exact `exec python3` command line. Launcher flags such as `-B` remain compatible with separate Python-file and Shell-prefix syntax checks. These checks do not execute delivery code.
 
 ## Versioned releases and rollback
+
+`aw release` manages the framework stable entry only; ordinary product adoption does not require it. External products follow their own release process. Every actual framework release still requires full verification of a frozen candidate; risk-based development checks do not replace that gate.
 
 The stable entry point at `$FRCLYO_HOME/框架` points to a read-only snapshot under `框架-版本/<full-commit-id>`. Workers resolve their physical version when they start, so publishing a new release does not change the scripts or modules used by running workers.
 
@@ -321,6 +355,8 @@ Follow [worker rules](工人守则.md), section 3 and the final tool conventions
 
 ## Board projects
 
+The chart board is now the default. Select a project to inspect per-round models and receipts. Historical totals require a separate local snapshot. macOS keeps the previous view at `/classic`.
+
 Unregistered rounds show “running” while active, then gray “test” (`TEST-` prefix) or “unregistered”, with failure suffixes; their results do not enter the action queue. Multiple active projects are grouped with stable colors and their responsible conversation. Optional `$FRCLYO_HOME/配置/项目表.json` maps projects to conversations:
 
 ```json
@@ -376,7 +412,7 @@ The comparison is a static snapshot review, not a performance ranking. Network i
 - [Tool comparison](docs/案例/工具对比.md)
 - [Task classification](docs/协议/任务分类标准.md), [decomposition and integration protocol](docs/协议/任务拆分与集成规范.md), and [task template](docs/协议/模板/任务卡.md)
 
-These documents are in Chinese. Protocols preserve a sanitized historical version: old skill names, routing choices, and networking prohibitions describe earlier rules or requirements, not implemented features of this release. Historical skills, runtime records, and corpora are not included. This README defines the current scope and development status.
+These documents are in Chinese. Current task templates and the three risk tiers follow the [brain manual](大脑手册.md); consult classification definitions as needed. Ordinary cards do not require a full seven-dimension rationale or manual duplication of machine-recorded identity, duration and usage. Historical protocols preserve a sanitized historical version: old skill names, routing choices, and networking prohibitions describe earlier rules or requirements, not implemented features of this release. Historical skills, runtime records, and corpora are not included. This README defines the current scope and development status.
 
 ## License
 

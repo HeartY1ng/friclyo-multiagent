@@ -4,6 +4,16 @@
 
 版本号按 `主版本.次版本.修订号` 递增。`0.x` 阶段命令和文件格式仍可能调整，有不兼容的地方会写在"升级注意"里。
 
+## v0.4.0
+
+- **Windows 原生入口**。用 Python 3.11+ 和 `aw.cmd` 管理任务卡、账本、交接、本地队列和前台看板。外部 CLI 工人及后台服务仍限 macOS。
+- **本地文本工人**。双击 `check-local.cmd` 或 `check-local.command` 只查服务和模型列表，主动加 `--live` 才会试答。支持 Ollama、LM Studio、llama.cpp 的兼容接口。任务按轮次保留结果、回执和可核对的用量。
+- **图表看板和接手**。默认首页按项目和任务查看模型、状态与每轮用量，macOS 保留 `/classic`。历史累计从单独的本机快照读取。用 `aw handoff --json` 向新对话交接。
+- **macOS 工人和经典看板**。完善 agy、代理与超时处理，补充离线验证。详见下方说明和[使用指南](docs/windows-local.md)。
+
+  - 经典看板：画布式缩放（25%～400%、拖动、适应屏幕、位置记忆并夹限）、低调深色 dashboard 布局；顶部显示 agy 额度（`agy usage` 的剩余百分比与重置时间，缺窗口保留上次值）及回执用量；坏回执只降级该项、状态接口严格 JSON；停服时回收额度查询进程组。
+  - 接入 agy（Antigravity CLI）：显式派活、严格 result 回执、看板订阅显示、版本登记与清理；使用自身沙箱及尽力 deny，保留宿主 HOME，已知不能可靠阻止读本机文件；补充 `.gemini` 禁读与离线回归。
+
 ## v0.3.1（2026-11-02）
 
 - 项目改名为 **friclyo-multiagent**（原名 frclyo-multiagent）。GitHub 仓库地址改成 `https://github.com/HeartY1ng/friclyo-multiagent`，旧地址会自动跳转；已经克隆的仓库可以运行 `git remote set-url origin https://github.com/HeartY1ng/friclyo-multiagent.git`。

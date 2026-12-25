@@ -5,36 +5,32 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agent 看板</title>
 <style>
-  /* ========== 颜色：浅色 / 深色跟随系统 ========== */
+  /* 石墨底与单一青绿强调色。红、黄只传递异常，项目色只作识别细线。 */
   :root {
-    --bg: #f4f3ef; --surface: #ffffff; --surface-2: #f8f7f4; --text: #1c1b19; --muted: #77746d;
-    --faint: #a9a59c; --line: #e6e3dc; --shadow: 0 1px 2px rgba(30,25,15,.05), 0 4px 16px rgba(30,25,15,.05);
-    --run: #1f9d55; --run-bg: #e4f5ea; --done: #2f63d6; --done-bg: #e6edfb;
-    --bad: #cf3c3c; --bad-bg: #fbe7e7; --amber: #b26a00; --amber-bg: #fdf0da; --gray-bg: #efede8;
+    color-scheme: dark; --bg: #131718; --surface: #1b2021; --surface-2: #202728;
+    --text: #e6eae8; --muted: #adb8b5; --faint: #84938e; --line: #38413e;
+    --grid: #ffffff08; --run: #77c9ad; --bad: #f09488; --amber: #e0b46d;
+    --done: var(--run); --run-bg: var(--surface); --done-bg: var(--surface-2);
+    --bad-bg: var(--surface); --amber-bg: var(--surface); --gray-bg: var(--surface-2);
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #141413; --surface: #1f1e1c; --surface-2: #262522; --text: #ecebe7; --muted: #a19d94;
-      --faint: #6f6b63; --line: #33312d; --shadow: 0 1px 2px rgba(0,0,0,.3), 0 4px 16px rgba(0,0,0,.25);
-      --run: #43d07f; --run-bg: #173523; --done: #7aa2ff; --done-bg: #1c2742;
-      --bad: #ff7070; --bad-bg: #3d1d1d; --amber: #f0b04f; --amber-bg: #3a2b12; --gray-bg: #2a2926;
-    }
+  @media (prefers-color-scheme: light) {
+    :root { color-scheme: light; --bg: #eff2ef; --surface: #fcfdfb; --surface-2: #e8ede9;
+      --text: #1c2925; --muted: #485c53; --faint: #5e7068; --line: #c6cec8;
+      --grid: #17382a0b; --run: #176b52; --bad: #a83b30; --amber: #855713; }
   }
-
   /* ========== 基础排版 ========== */
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text);
          font: 14px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
          -webkit-font-smoothing: antialiased; }
-  .wrap { max-width: 1180px; margin: 0 auto; padding: 24px 20px 60px; }
-  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 2px; }
   button { font: inherit; color: inherit; cursor: pointer; }
   .muted { color: var(--muted); }
   pre { white-space: pre-wrap; word-break: break-word; font: 12.5px/1.6 ui-monospace, "SF Mono", Menlo, monospace; margin: 0; }
 
   /* ========== 顶栏 ========== */
   .top { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px 16px; flex-wrap: wrap; }
-  .eyebrow { font-size: 12px; letter-spacing: .08em; color: var(--muted); font-weight: 600; }
   h1 { font-size: 24px; line-height: 1.3; margin: 2px 0 0; letter-spacing: -.01em; }
   .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   select { font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--line);
@@ -43,22 +39,21 @@
   .pill.live { background: var(--run-bg); color: var(--run); }
   .pill.dead { background: var(--bad-bg); color: var(--bad); }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; flex: none; }
-  .pulse { animation: pulse 1.6s ease-in-out infinite; }
-  @keyframes pulse { 50% { opacity: .3; } }
 
-  /* ========== 健康条 ========== */
-  .health { display: flex; gap: 8px; flex-wrap: wrap; margin: 16px 0 6px; }
+  /* 日审与豁免明细沿用圆点状态，移到任务旁边便于对照。 */
   .chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 10px; font-size: 12.5px;
           background: var(--surface); border: 1px solid var(--line); }
   .chip b { font-weight: 600; white-space: nowrap; }
   .chip { flex-wrap: wrap; white-space: nowrap; }
   .chip span { color: var(--muted); }
+  details.chip { display: block; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+  details.chip summary { cursor: pointer; }
+  details.chip ul { padding-left: 20px; max-width: 80ch; }
   .chip.ok .dot { color: var(--run); } .chip.warn .dot { color: var(--amber); } .chip.bad .dot { color: var(--bad); }
   .chip.unk .dot { color: var(--faint); }
   .chip.bad { border-color: var(--bad); }
   .meter { width: 46px; height: 5px; border-radius: 5px; background: var(--line); overflow: hidden; }
   .meter i { display: block; height: 100%; background: var(--run); }
-  .chip.warn .meter i { background: var(--amber); } .chip.bad .meter i { background: var(--bad); }
 
   /* ========== 分区标题 ========== */
   section { margin-top: 26px; }
@@ -169,7 +164,8 @@
   .tab.on { color: var(--text); border-bottom-color: var(--text); font-weight: 600; }
   .db { flex: 1; overflow: auto; padding: 16px 20px 40px; }
   .box { border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; font-size: 13px; }
-  .box.amber { background: var(--amber-bg); } .box.blue { background: var(--done-bg); } .box.gray { background: var(--surface-2); }
+  /* 抽屉的警示只用左边线着色，长说明仍易读。 */
+  .box.amber { background: var(--surface-2); border-left: 2px solid var(--amber); } .box.blue { background: var(--done-bg); } .box.gray { background: var(--surface-2); }
   .box h4 { margin: 0 0 6px; font-size: 13px; }
   .tl { list-style: none; margin: 0; padding: 0; }
   .tl li { display: grid; grid-template-columns: 22px 1fr auto; gap: 8px; padding: 6px 0; border-top: 1px dashed var(--line); font-size: 13px; }
@@ -202,36 +198,116 @@
   }
   /* 放弃、未登记、测试都属于已结束的中性状态，用同一灰色调弱化结论，不看成失败。 */
   .badge.gray { color: var(--muted); background: var(--bg); }
+  /* 滚动容器保留浏览器的滚轮和触屏滚动；仅在内容小于视口时允许在剩余空间里移动。 */
+  #viewport { position: fixed; inset: 0; overflow: scroll; overscroll-behavior: contain; overflow-anchor: none;
+    background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg,var(--grid) 1px, transparent 1px);
+    background-size: 24px 24px; background-attachment: local; }
+  #world { width: var(--world-width, max-content); padding: var(--pad-y, 0px) var(--pad-x, 0px); }
+  #canvas { width: var(--board-width, 100vw); padding: 20px clamp(12px, 2vw, 32px) 24px; margin: 0; }
+  #viewport.pan-ready, #viewport.pan-ready * { cursor: grab; }
+  #viewport.panning, #viewport.panning * { cursor: grabbing; user-select: none; }
+  .zoom-tools { position: fixed; right: 14px; bottom: max(12px, env(safe-area-inset-bottom)); display: flex;
+    align-items: center; border: 1px solid var(--faint); border-radius: 3px; background: var(--surface); overflow: hidden; }
+  .zoom-tools output, .zoom-tools button { padding: 5px 9px; font: 12px/1.6 var(--mono); }
+  .zoom-tools output { min-width: 5ch; text-align: center; color: var(--run); }
+  .zoom-tools button { border: 0; border-left: 1px solid var(--line); background: transparent; }
+  .zoom-tools button:hover, .zoom-tools button:focus-visible { background: var(--surface-2); }
+  .zoom-tools button:disabled { color: var(--faint); cursor: default; }
+
+  /* 先读左上的待办和横向额度，再看主区任务；窄屏按阅读顺序落成单列。 */
+  .top { border-bottom: 1px solid var(--line); padding-bottom: 13px; align-items: center; }
+  h1 { font-size: 21px; border-left: 3px solid var(--run); padding-left: 10px; margin: 0; }
+  .dashboard { display: grid; grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+    grid-template-areas: "operations health" "recent recent" "archive archive";
+    align-items: start; gap: 22px 18px; padding-top: 18px; }
+  .dashboard section { margin: 0; min-width: 0; }
+  .attention-panel { grid-area: attention; } .quota-panel { grid-area: quotas; }
+  .running-panel { grid-area: running; } .audit-panel { grid-area: audit; }
+  .recent-panel { grid-area: recent; } .release-dispatch { grid-area: archive; }
+  .operations, #health { display: flex; flex-direction: column; min-width: 0; gap: 18px; }
+  .operations { grid-area: operations; } #health { grid-area: health; }
+  h2 { margin: 0 0 7px; font-size: 14px; }
+  .attention-panel h2 { font-size: 17px; }
+  .quota-strip { display: flex; align-items: stretch; gap: 1px; flex-wrap: wrap; background: var(--line);
+    border: 1px solid var(--line); }
+  .quota-unit { background: var(--surface); flex: 1 1 150px; min-width: 0; padding: 9px 11px; }
+  .quota-unit.agy { flex: 2 1 252px; }
+  .provider .dot { margin-right: 5px; color: var(--run); }
+  .provider.warn .dot { color: var(--amber); } .provider.unk .dot { color: var(--faint); }
+  .quota-unit h3 { margin: 0 0 6px; font-size: 13px; }
+  .quota-unit small { display: block; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+  .quota-row { display: flex; align-items: baseline; justify-content: space-between; gap: 2px 9px; flex-wrap: wrap; }
+  .quota-row strong { font-size: 12px; }
+  .quota-record + .quota-record { border-top: 1px solid var(--line); padding-top: 4px; margin-top: 4px; }
+  .quota-group { margin: 5px 0 1px; font: 600 12px/1.4 var(--mono); }
+  .quota-foot { margin-top: 5px; }
+  .measure { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+  .quota-unit .meter { display: inline-block; width: 34px; height: 3px; }
+  .quota-record.warn .meter i { background: var(--amber); } .quota-record.bad .meter i { background: var(--bad); }
+  .meter i { transition: width .15s; }
+  .quota-unit, .proj, .row .sub, .row .num, .row .when, .run .times, .tl .tm, .facts, .dispatch-counts, .task-metrics, .what small, h2 .n {
+    font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .quota-unit { font-size: 12px; overflow-wrap: anywhere; } .audit-panel .chip { border-radius: 2px; width: 100%; }
+  .card, .btn, select, .pill, .badge, .who, .box, .doc, .rchip, .dh .x, .run .step, h2 .n { border-radius: 2px; }
+  .card { box-shadow: none; } .drawer { box-shadow: none; }
+  .badge { justify-self: start; padding: 2px 5px; background: transparent; }
+  .badge::before { content: ''; display: inline-block; width: 5px; height: 5px; border-radius: 50%; margin-right: 5px; background: currentColor; }
+  .project-tag { border: 0; border-left: 2px solid var(--project-light); border-radius: 0; padding: 0 5px; color: var(--muted); }
+  @media (prefers-color-scheme: dark) { .project-tag { border-color: var(--project-dark); } }
+  .item { grid-template-columns: 2px minmax(0,1fr); gap: 0 10px; }
+  .item .acts { grid-column: 2; margin-top: 6px; }
+  .attn, .grid, .release-grid { gap: 6px; }
+  .grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
+  .calm { padding: 10px 12px; }
+  .drawer, .shade { z-index: 2; transition: none; }
+  .drawer:not(.on) { visibility: hidden; }
+  @media (max-width: 840px) {
+    .operations, #health { display: contents; }
+    .dashboard { grid-template-columns: minmax(0,1fr); gap: 16px;
+      grid-template-areas: "attention" "quotas" "running" "recent" "audit" "archive"; }
+  }
+  @media (max-width: 720px) {
+    .row { grid-template-columns: auto minmax(0,1fr) auto; gap: 3px 8px; padding: 8px 10px; }
+    .row .num.t, .row .num.c { display: block; text-align: left; }
+    .row .num.t { grid-column: 2; } .row .num.c { grid-column: 2; }
+    .row .when { grid-column: 3; grid-row: 1; }
+    .release-grid { grid-template-columns: minmax(0,1fr); }
+  }
+  @media (prefers-reduced-motion: reduce) { .prog i, .meter i { transition: none; } }
 </style>
 </head>
 <body>
-<div class="wrap">
+<!-- 滚动视口、留白和实际内容分层，详情抽屉与缩放控件固定在画布外。 -->
+<div id="viewport" tabindex="0" aria-label="可缩放的工作看板"><div id="world"><main id="canvas">
   <!-- 顶栏：标题、项目切换、实时状态 -->
   <div class="top">
     <div>
-      <div class="eyebrow">多 AGENT 协作</div>
       <h1>工作看板</h1>
     </div>
     <div class="controls">
       <select id="project" aria-label="选择项目"></select>
-      <span id="live" class="pill live"><i class="dot pulse"></i>连接中…</span>
+      <span id="live" class="pill live"><i class="dot"></i>连接中…</span>
     </div>
   </div>
-  <!-- ④ 健康条：额度、余额、安全（常驻，一眼扫过） -->
-  <div id="health" class="health"></div>
+  <!-- 网格按关注顺序排列；额度横条和日审使用同一次健康快照。 -->
+  <div class="dashboard">
 
+  <!-- 左列把待办和正在执行的任务连续排列；右侧额度再多也不会挤走任务。 -->
+  <div class="operations">
   <!-- ① 要你处理 -->
-  <section>
+  <section class="attention-panel">
     <h2>要你处理 <span class="n" id="attn-n">0</span></h2>
     <div id="attn" class="attn"></div>
   </section>
   <!-- ② 正在干活 -->
-  <section>
+  <section class="running-panel">
     <h2>正在干活 <span class="n" id="run-n">0</span></h2>
     <div id="running" class="grid"></div>
   </section>
+  </div>
+  <div id="health"></div>
   <!-- ③ 最近完成 -->
-  <section>
+  <section class="recent-panel">
     <h2>最近完成 <span class="n" id="rec-n">0</span><span class="muted" style="font-weight:400;font-size:12px">最近 14 天</span></h2>
     <div id="recent" class="card list"></div>
   </section>
@@ -239,6 +315,16 @@
     <h2 id="release-dispatch-heading">版本与派活 <span class="muted" style="font-weight:400;font-size:12px">全部项目</span></h2>
     <div id="release-dispatch" class="release-grid"></div>
   </section>
+</div>
+</main></div></div>
+
+<!-- 工具条独立固定，鼠标提示与可访问名称同时说明各按钮。 -->
+<div id="zoom-tools" class="zoom-tools" role="group" aria-label="画布缩放">
+  <output id="zoom-value" aria-label="当前缩放" title="捏合或 Ctrl/⌘ 加滚轮缩放；空格加拖动或中键拖动画布">100%</output>
+  <button id="zoom-out" type="button" aria-label="缩小" title="缩小">−</button>
+  <button id="zoom-in" type="button" aria-label="放大" title="放大">+</button>
+  <button id="zoom-fit" type="button">适应屏幕</button>
+  <button id="zoom-reset" type="button" title="恢复 100%（⌘/Ctrl+0）">100%</button>
 </div>
 
 <!-- 详情抽屉 -->
@@ -295,8 +381,10 @@ function clock(s) {   // 12:05 这种计时器格式
 }
 function hm(t) { t = finiteNumber(t); if (!t) return ''; const d = new Date(t * 1000); return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); }
 function tm(t) { t = finiteNumber(t); if (!t) return ''; const d = new Date(t * 1000); return [d.getHours(), d.getMinutes(), d.getSeconds()].map(x => String(x).padStart(2, '0')).join(':'); }
-function ktok(n) { n = finiteNumber(n); if (!n) return '—'; return n >= 1000 ? (n / 1000).toFixed(n >= 100000 ? 0 : 1) + 'k' : String(n); }
-const WORKER = { codex: 'Codex', opencode: 'OpenCode', qunxian: '群贤', claude: 'Claude' };
+// 区分已记录的零和异常或缺失的计数；未知值不参加数字缩写。
+function ktok(n) { n = finiteNumber(n); if (n === null) return '未知'; return n >= 1000 ? (n / 1000).toFixed(n >= 100000 ? 0 : 1) + 'k' : String(n); }
+// 新工人使用独立显示名，列表和详情共用映射。
+const WORKER = { codex: 'Codex', opencode: 'OpenCode', agy: 'agy', qunxian: '群贤', claude: 'Claude' };
 function who(w, m, e) {
   const parts = [WORKER[w] || w || '?'];
   if (m) parts.push(String(m).split('/').pop());
@@ -357,6 +445,8 @@ function render() {
   renderRunning(d.正在干活 || []); renderRecent(d.最近完成 || []);
   renderReleaseDispatch(d.版本与派活 || {});
   tick();
+  // 内容更新后，按实际高度恢复位置，短页面也不会停在越界处。
+  restoreCanvasAfterData();
 }
 
 function renderLive() {
@@ -366,7 +456,7 @@ function renderLive() {
     el.innerHTML = '<i class="dot"></i>连不上看板服务' + (S.lastOk ? ' · 上次更新 ' + ago(S.lastOk / 1000) : '');
   } else if (S.lastOk) {
     el.className = 'pill live';
-    el.innerHTML = '<i class="dot pulse"></i>实时';
+    el.innerHTML = '<i class="dot"></i>实时';
   }
 }
 
@@ -380,44 +470,94 @@ function renderProjects(d) {
 // 每个数值显示上次成功时间；失败原因独立展示，保留原数值与成功时间。
 function healthAge(item) {
   return item && item.更新时间 != null
-    ? '<span data-health-updated="' + esc(item.更新时间) + '">' + Math.max(0, Math.floor(nowS() - item.更新时间)) + ' 秒前更新</span>'
+    // 每秒的 tick 填写经过时长，避免每次拉取都替换整条额度和日审。
+    ? '<span data-health-updated="' + esc(item.更新时间) + '"></span>'
     : '<span>尚未成功更新</span>';
 }
 function healthError(item) {
   return item && item.错误 ? '<span class="muted">查询失败（' + esc(item.错误) + '）</span>' : '';
 }
+// 数值旁的小条只表示给定分母的比例；现金余额没有上限，直接显示金额。
+function quotaMeter(percent) {
+  const width = Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : 0;
+  return '<span class="meter" aria-hidden="true"><i style="width:' + width + '%"></i></span>';
+}
+function quotaRecord(label, value, percent, reset, original = label) {
+  // 直接在浏览器换成本地时间；旧数据可能没有时间或超出日期范围。
+  const date = typeof reset === 'number' ? new Date(reset * 1000) : null;
+  const local = date && Number.isFinite(date.getTime()) ? date.toLocaleString(undefined,
+    {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false}) : '';
+  return '<div class="quota-record"><div class="quota-row"><span title="' + esc(original) + '">' + esc(label) + '</span>' +
+    '<strong class="measure">' + quotaMeter(percent) + esc(value) + '</strong></div>' +
+    '<small>' + (local ? esc(local) + ' 重置' : '重置时间未提供') + '</small></div>';
+}
 function renderHealth(h) {
+  // 订阅和余额留在同一横条；每个 Codex 窗口保留自己的状态与失败提示。
   const chips = [];
-  // Codex 额度由 app-server 每分钟查询，失败时颜色提醒但不清空上次值。
   const q = h.codex;
   const windows = q && (q.窗口 || (q.已用 != null ? [q] : []));
-  if (windows && windows.length) {
-    for (const w of windows) {
-      const lv = w.已用 >= 90 ? 'bad' : q.错误 || w.已用 >= 70 ? 'warn' : 'ok';
-      chips.push('<div class="chip ' + lv + '"><i class="dot"></i><b>Codex ' + esc(w.名字 || '额度（窗口未知）') + '</b>' +
-        '<div class="meter"><i style="width:' + Math.min(100, w.已用) + '%"></i></div>已用 ' + esc(w.已用) + '%' + healthAge(q) +
-        (w.重置 ? '<span>· ' + esc(hm(w.重置)) + ' 重置</span>' : '') + healthError(q) + '</div>');
+  let codex = '';
+  for (const w of windows || []) {
+    const lv = w.已用 >= 90 ? 'bad' : q.错误 || w.已用 >= 70 ? 'warn' : 'ok';
+    codex += '<div class="quota-record ' + lv + '">' + quotaRecord(w.名字 || '额度（窗口未知）',
+      '已用 ' + w.已用 + '%', w.已用, w.重置) + healthError(q) + '</div>';
+  }
+  chips.push('<div class="quota-unit"><h3>Codex 额度</h3>' + (codex || '暂无数据' + healthError(q)) +
+    '<small class="quota-foot">' + healthAge(q) + '</small></div>');
+
+  // Google 只返回剩余百分比；同一组共用一个表头，失败时仍显示本地回执用量。
+  const agy = h.agy, usage = h.agy用量;
+  let body = '';
+  if (agy && agy.错误) {
+    body = '<div>agy 额度：读取失败（' + esc(agy.错误) + '）</div>';
+  } else if (agy && Array.isArray(agy.窗口)) {
+    const groups = new Map();
+    for (const w of agy.窗口) {
+      if (!groups.has(w.模型组)) groups.set(w.模型组, []);
+      groups.get(w.模型组).push(w);
+    }
+    for (const [name, rows] of groups) {
+      body += '<div class="quota-group">' + esc(name) + '</div>';
+      // 已知窗口显示短中文名，悬停可读原名；新窗口直接显示 CLI 名称。
+      for (const w of rows) {
+        const label = w.名字 === 'Weekly Limit Remaining' ? '每周' :
+          w.名字 === 'Five Hour Limit Remaining' ? '5 小时' : w.名字;
+        body += quotaRecord(label, '剩余 ' + w.剩余 + '%', w.剩余, w.重置, w.名字);
+        // 漏回的窗口保留自己的采样时间，防止把旧额度看成刚查到的值。
+        if (w.本次未返回) body += '<small>本次未返回 · ' + healthAge(w) + '</small>';
+      }
     }
   } else {
-    chips.push('<div class="chip unk"><i class="dot"></i><b>Codex 额度</b><span>暂无数据</span>' + healthAge(q) + healthError(q) + '</div>');
+    body = '<div>正在读取</div>';
   }
-  // 余额同时显示更新时间与错误；币种来自官方响应，避免把美元标成人民币。
-  for (const b of (h.余额 || [])) {
+  const total = key => usage && Number.isFinite(usage[key]) ? usage[key].toLocaleString() : '未知';
+  chips.push('<div class="quota-unit agy"><h3>agy 额度</h3>' + body + '<div class="quota-foot">回执已记录 tokens' +
+    (usage && usage.部分 ? ' · 小计（部分）' : '') + ' · 今天 ' +
+    esc(total('今天')) + ' / 本周 ' + esc(total('本周')) + '</div><small>Google 只给百分比，不给次数</small></div>');
+
+  // 保留供应商原单位，用明确的“已用 / 限额”计算条长；无重置时间时不猜测。
+  for (const b of h.余额 || []) {
+    let value = '';
     if (Array.isArray(b.额度) && b.额度.length) {
-      const details = b.额度.map(w => '<span>' + esc(w.名字) + '：已用 ' +
-        esc(w.已用) + esc(w.单位) + ' / ' + esc(w.限额) + esc(w.单位) + '，' +
-        (w.重置 ? esc(new Date(w.重置 * 1000).toLocaleString()) + ' 重置' : '重置时间未提供') + '</span>').join('');
-      chips.push('<div class="chip ' + (b.错误 ? 'warn' : 'ok') + '"><i class="dot"></i><b>' +
-        esc(b.名字) + '</b>' + details + healthAge(b) + healthError(b) + '</div>');
+      value = b.额度.map(w => {
+        // 次数和短条使用同一分母；百分比窗口保留原单位，避免重复显示。
+        const percent = w.已用 / w.限额 * 100;
+        const counts = '已用 ' + w.已用 + w.单位 + ' / ' + w.限额 + w.单位;
+        const label = w.单位 === '次' && Number.isFinite(percent) ?
+          counts + '（' + percent.toLocaleString(undefined, {maximumFractionDigits: 2}) + '%）' : counts;
+        return quotaRecord(w.名字, label, percent, w.重置);
+      }).join('');
     } else if (b.余额 != null) {
-      const lv = b.错误 || b.余额 < 10 ? 'warn' : 'ok';
       const currency = b.币种 === 'CNY' ? '¥' : b.币种 === 'USD' ? '$' : (b.币种 || '') + ' ';
-      chips.push('<div class="chip ' + lv + '"><i class="dot"></i><b>' + esc(b.名字) + '</b>' + esc(currency) + Number(b.余额).toFixed(2) + healthAge(b) + healthError(b) + '</div>');
-    } else {
-      chips.push('<div class="chip unk"><i class="dot"></i><b>' + esc(b.名字) + '</b>' +
-        (b.说明 ? '<span>' + esc(b.说明) + '</span>' : healthAge(b) + healthError(b)) + '</div>');
+      value = '<strong>' + esc(currency) + Number(b.余额).toFixed(2) + '</strong>';
     }
+    // 余额偏低或查询失败时用小点提示，保留已有的告警语义。
+    const status = b.错误 || (b.余额 != null && b.余额 < 10) ? 'warn' : value ? 'ok' : 'unk';
+    chips.push('<div class="quota-unit"><h3 class="provider ' + status + '"><i class="dot"></i>' + esc(b.名字) + '</h3>' + value + '<small>' +
+      (b.说明 ? esc(b.说明) : healthAge(b) + healthError(b)) + '</small></div>');
   }
+  const quotas = '<section class="quota-panel"><h2>额度与余额</h2><div class="quota-strip">' + chips.join('') + '</div></section>';
+  chips.length = 0;
   // 日审只报告公共库核对的证据，不把证据核对宣传成整机安全审计。
   const a = h.日审;
   if (a) {
@@ -427,10 +567,19 @@ function renderHealth(h) {
     chips.push('<div class="chip ' + lv + '" title="核对完成卡与最新回执，每小时运行"><i class="dot"></i><b>日审 · 证据核对</b>' +
       esc(a.核对卡数) + ' 张卡，' + bad + ' 个问题' + (warnings ? '，' + warnings + ' 个提醒' : '') +
       '<span>· ' + esc(ago(a.时间)) + '</span></div>');
+    const waived = a.已豁免 || [];
+    const cards = Array.isArray(a.豁免卡) ? [...new Set(a.豁免卡)] : null;
+    if (cards ? cards.length : waived.length) {
+      const summary = cards ? cards.length + ' 张' : waived.length + ' 条（旧格式）';
+      chips.push('<details class="chip" data-panel-detail="audit-waivers"' + (panelExpanded.has('audit-waivers') ? ' open' : '') + '><summary>已豁免 ' + summary + '</summary>' +
+        (cards ? '<p>' + cards.map(esc).join('、') + '</p>' : '') + '<ul>' +
+        waived.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul></details>');
+    }
   } else {
     chips.push('<div class="chip unk"><i class="dot"></i><b>日审</b><span>正在首次核对</span></div>');
   }
-  put('health', chips.join(''));
+  // 日审和豁免详情位于次要区；刷新时保持用户展开的详情。
+  put('health', quotas + '<section class="audit-panel"><h2>安全校验</h2>' + chips.join('') + '</section>');
 }
 
 // 固定色板与名称哈希：刷新、筛选及三个区域都使用同一项目色。
@@ -464,7 +613,7 @@ function renderAttention(list) {
   $('attn-n').textContent = shown.length;
   let html = '';
   if (!shown.length) {
-    html = '<div class="card calm"><i class="dot"></i>没有需要你处理的事</div>';
+    html = '<div class="card calm"><i class="dot"></i>无需处理</div>';
   } else {
     html = shown.map(x => {
       const lvName = { red: '要紧', amber: '要处理', gray: '有空看看' }[x.级别] || '';
@@ -557,7 +706,7 @@ function renderRunning(list) {
     const x = roundNumbers(row);
     const claimed = x.种类 === 'claimed';
     return '<div class="card run" data-open="' + esc(x.任务) + '" data-round="' + esc(x.轮次 || '') + '" data-tab="progress">' +
-      '<div class="head"><span class="who' + (claimed ? ' idle' : '') + '"><i class="dot' + (claimed ? '' : ' pulse') + '"></i>' + esc(who(x.工人, x.模型, x.档位)) + '</span>' +
+      '<div class="head"><span class="who' + (claimed ? ' idle' : '') + '"><i class="dot"></i>' + esc(who(x.工人, x.模型, x.档位)) + '</span>' +
       projectTag(x.项目) + '<span class="proj">' + esc(x.任务) + (x.轮次 ? ' ' + esc(x.轮次) : '') + '</span></div>' +
       '<div class="title">' + esc(x.标题) + '</div>' +
       (x.超时秒 ? '<div class="prog" data-start="' + esc(x.开始) + '" data-timeout="' + esc(x.超时秒) + '"><i style="width:0"></i></div>' : '') +
@@ -612,7 +761,8 @@ setInterval(() => { tick(); if (S.failing) renderLive(); }, 1000);
 // ================= 4. 详情抽屉 =================
 const TABS = [['progress', '进展'], ['result', '交付说明'], ['card', '任务卡'], ['receipt', '回执'], ['files', '文件'], ['kanban', '账本记录']];
 const STATE_TEXT = { running: '进行中', done: '执行完成', timeout: '超时', failed: '失败', interrupted: '中断' };
-const ICON = { start: '▶', tool: '⚙', out: '✓', warn: '✗', say: '💬', think: '·', edit: '✎', end: '■', error: '⚠' };
+// 时间线用简短文字标记事件，避免系统把图标渲染为彩色表情。
+const ICON = { start: '▶', tool: '具', out: '✓', warn: '✗', say: '言', think: '·', edit: '✎', end: '■', error: '!' };
 let drawerTimer = null;
 let fileRequest = 0;
 let detailRequest = 0;
@@ -665,6 +815,7 @@ function renderDrawer() {
   // 头部：标题、任务号、项目、结论、轮次切换、关键数字
   let h = '<button class="x" data-close="1" aria-label="关闭">×</button><h3>' + esc(d.标题) + '</h3>' +
     '<div class="meta"><span class="badge ' + esc(d.结论级别) + '">' + esc(d.结论) + '</span><span>' + esc(d.任务) + '</span><span>' + esc(d.项目) + '</span>' +
+    (d.接手提示 ? '<span>' + esc(d.接手提示) + '</span>' : '') +
     (d.看板 ? '<span>看板：' + esc(d.看板.状态) + ' · 派给 ' + esc(d.看板.派给) + ' · ' + esc(d.看板.派活人) + ' 派的</span>' : '') + '</div>';
   if (d.轮次.length) {
     h += '<div class="rounds">' + d.轮次.map(x => {
@@ -676,15 +827,16 @@ function renderDrawer() {
   if (r) {
     const secs = (r.结束 || nowS()) - (r.开始 || nowS());
     const tok = r.用量 ? ktok(r.用量.输入) + ' 入 / ' + ktok(r.用量.输出) + ' 出' +
-      (r.用量.缓存读取 != null ? ' / 缓存读取 ' + ktok(r.用量.缓存读取) : '') +
-      (r.用量.缓存写入 != null ? ' / 缓存写入 ' + ktok(r.用量.缓存写入) : '') : '—';
+      ('缓存读取' in r.用量 ? ' / 缓存读取 ' + ktok(r.用量.缓存读取) : '') +
+      ('缓存写入' in r.用量 ? ' / 缓存写入 ' + ktok(r.用量.缓存写入) : '') : '—';
+    // agy 费用按订阅展示；没有金额证据时不能显示零美元。
     h += '<div class="facts">' +
       '<div><span>谁做的</span>' + esc(who(r.工人, r.模型, r.档位)) + '</div>' +
       '<div><span>开始</span>' + esc(hm(r.开始)) + '</div>' +
       '<div><span>用时</span>' + (r.状态 === 'running' ? '<b data-since="' + esc(r.开始) + '">' + esc(clock(secs)) + '</b>' + (r.超时秒 ? ' / ' + esc(clock(r.超时秒)) : '') : esc(dur(secs))) + '</div>' +
       '<div><span>步数</span>' + esc(r.步数 || 0) + '</div>' +
       '<div><span>tokens</span>' + esc(tok) + '</div>' +
-      '<div><span>费用</span>' + esc(r.费用 != null ? '$' + r.费用.toFixed(4) : r.工人 === 'codex' ? '订阅额度' : '—') + '</div>' +
+      '<div><span>费用</span>' + esc(r.费用 != null ? '$' + r.费用.toFixed(4) : ['codex', 'agy'].includes(r.工人) ? '订阅额度' : '—') + '</div>' +
       (r.退出码 != null ? '<div><span>退出码</span>' + esc(r.退出码) + '</div>' : '') + '</div>';
   }
   h += '<div class="tabs">' + TABS.map(([k, n]) => '<button class="tab' + (o.tab === k ? ' on' : '') + '" data-tab-pick="' + k + '">' + n + '</button>').join('') + '</div>';
@@ -696,7 +848,7 @@ function renderDrawer() {
   let b = '';
   if (!r && o.tab !== 'kanban') b = '<div class="muted">' + (rawRound ? '正在加载这一轮…' : '这件活还没有执行记录（只有登记记录）。') + '</div>';
   else if (o.tab === 'progress') {
-    b = (r.状态 === 'running' ? '<div class="box blue"><i class="dot pulse" style="color:var(--done)"></i> 正在干活，每 2 秒自动更新</div>' : '') +
+    b = (r.状态 === 'running' ? '<div class="box blue"><i class="dot" style="color:var(--done)"></i> 正在干活，每 2 秒自动更新</div>' : '') +
       (r.时间线总数 > r.时间线.length ? '<div class="muted" style="font-size:12px;margin-bottom:6px">共 ' + esc(r.时间线总数) + ' 条，只显示最后 ' + r.时间线.length + ' 条</div>' : '') +
       (r.时间线.length ? '<ul class="tl">' + r.时间线.map(x => '<li class="' + esc(x.k) + '"><span class="ic">' + esc(ICON[x.k] || '·') + '</span><span class="s">' + esc(x.s) + '</span><span class="tm">' + esc(tm(x.t)) + '</span>' +
         (x.d ? '<details><summary>细节</summary><pre>' + esc(x.d) + '</pre></details>' : '') + '</li>').join('') + '</ul>' : '<div class="muted">还没有动静。</div>');
@@ -727,7 +879,7 @@ function renderDrawer() {
         '<div><span>派给</span>' + esc(k.派给) + '</div><div><span>派活人</span>' + esc(k.派活人) + '</div>' +
         (k.卡住原因 ? '<div><span>卡住原因</span>' + esc(k.卡住原因) + '</div>' : '') + '</div>';
       if (k.执行记录 && k.执行记录.length) b += '<h4 style="margin:16px 0 6px">完成记录</h4><ul class="tl">' + k.执行记录.map(x => '<li><span class="ic">' + (x.结果 === 'completed' ? '✓' : '■') + '</span><span class="s">' + esc(x.摘要 || x.结果 || '') + (x.附加 ? '\n' + esc(JSON.stringify(x.附加)) : '') + '</span><span class="tm">' + esc(hm(x.结束)) + '</span></li>').join('') + '</ul>';
-      if (k.留言 && k.留言.length) b += '<h4 style="margin:16px 0 6px">留言</h4><ul class="tl">' + k.留言.map(x => '<li><span class="ic">💬</span><span class="s">' + esc(x.内容) + '</span><span class="tm">' + esc(hm(x.时间)) + '</span></li>').join('') + '</ul>';
+      if (k.留言 && k.留言.length) b += '<h4 style="margin:16px 0 6px">留言</h4><ul class="tl">' + k.留言.map(x => '<li><span class="ic">言</span><span class="s">' + esc(x.内容) + '</span><span class="tm">' + esc(hm(x.时间)) + '</span></li>').join('') + '</ul>';
       // 账本每条事件完整展示在可展开细节中，保留原布局并继续对文字做转义。
       b += '<h4 style="margin:16px 0 6px">事件</h4><ul class="tl">' + k.事件.map(x => '<li><span class="ic">·</span><span class="s">' + esc(x.类型) + '<details><summary>细节</summary><pre>' + esc(JSON.stringify(x.内容, null, 2)) + '</pre></details></span><span class="tm">' + esc(hm(x.时间)) + '</span></li>').join('') + '</ul>';
     }
@@ -799,6 +951,148 @@ document.addEventListener('click', (ev) => {
 $('shade').addEventListener('click', closeTask);
 document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && S.open) closeTask(); });
 $('project').addEventListener('change', (ev) => { S.project = ev.target.value; S.html = {}; writeHash(); S.data = null; poll0(); });
+
+// 画布交互只绑定一次；数据刷新只改内部模块，抽屉、工具条仍按屏幕像素操作。
+let restoreCanvasAfterData = () => {};
+function initCanvas() {
+  const view = $('viewport'), world = $('world'), canvas = $('canvas'), tools = $('zoom-tools');
+  const storageKey = 'board.canvas.v1';
+  const clamp = n => Math.min(4, Math.max(0.25, n));
+  let scale = 1, saved = null, drag = null, space = false, pinch = null, panClick = false, saveTimer;
+  try { saved = JSON.parse(localStorage.getItem(storageKey)); } catch (e) {}
+  if (saved && [saved.scale, saved.x, saved.y].every(Number.isFinite)) scale = clamp(saved.scale);
+  else saved = null;
+
+  // CSS zoom 让浏览器按新字号绘制并计算实际占地；缩放前后的同一个内容点保持在指针下方。
+  let padX = 0, padY = 0;
+  function size() {
+    world.style.setProperty('--board-width', Math.min(1600, view.clientWidth) + 'px');
+    canvas.style.zoom = scale;
+    // 大画布的滚动范围恰好等于内容；小画布只允许在视口剩余空间中移动。
+    const rect = canvas.getBoundingClientRect();
+    padX = Math.max(0, view.clientWidth - rect.width);
+    padY = Math.max(0, view.clientHeight - rect.height);
+    // 显式设置缩放后的可滚宽度，浏览器无需根据 zoom 元素推断其父层宽度。
+    world.style.setProperty('--world-width', (rect.width + 2 * padX) + 'px');
+    world.style.setProperty('--pad-x', padX + 'px');
+    world.style.setProperty('--pad-y', padY + 'px');
+    $('zoom-value').textContent = Math.round(scale * 100) + '%';
+    $('zoom-out').disabled = scale <= 0.25;
+    $('zoom-in').disabled = scale >= 4;
+  }
+  function place(x, y) {
+    // 位置按距内容左上角的屏幕像素保存；旧窗口大小留下的偏移也按当前边界夹限。
+    const rect = canvas.getBoundingClientRect();
+    const bound = (offset, spare, extent) => Math.max(-spare, Math.min(offset, Math.max(0, extent)));
+    view.scrollTo(padX + bound(x, padX, rect.width - view.clientWidth),
+      padY + bound(y, padY, rect.height - view.clientHeight));
+  }
+  function remember() {
+    if (saved) return;
+    try {
+      localStorage.setItem(storageKey, JSON.stringify({scale, x: view.scrollLeft - padX,
+        y: view.scrollTop - padY}));
+    } catch (e) {}
+  }
+  function zoom(next, x = view.clientWidth / 2, y = view.clientHeight / 2) {
+    saved = null;
+    const rect = canvas.getBoundingClientRect();
+    const ratio = clamp(next) / scale;
+    scale = clamp(next);
+    size();
+    place((x - rect.left) * ratio - x, (y - rect.top) * ratio - y);
+    remember();
+  }
+  function reset(fit) {
+    saved = null;
+    // 整幅内容按长宽中更紧的一边适配，并给固定工具条留出空间。
+    scale = fit ? clamp(Math.min(view.clientWidth / canvas.offsetWidth,
+      (view.clientHeight - tools.offsetHeight - 24) / canvas.offsetHeight)) : 1;
+    size();
+    place(0, 0);
+    remember();
+  }
+  size();
+  place(saved ? saved.x : 0, saved ? saved.y : 0);
+  // 数据刷新、展开或窗口改宽都可能改变内容尺寸，按新边界恢复原来看的位置。
+  function relayout() {
+    const x = saved ? saved.x : view.scrollLeft - padX;
+    const y = saved ? saved.y : view.scrollTop - padY;
+    size();
+    place(x, y);
+  }
+  restoreCanvasAfterData = () => { relayout(); saved = null; };
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(relayout).observe(canvas);
+  view.addEventListener('scroll', () => {
+    clearTimeout(saveTimer); saveTimer = setTimeout(remember, 120);
+  }, {passive: true});
+  window.addEventListener('pagehide', remember);
+  window.addEventListener('resize', relayout);
+
+  // 普通滚轮完全交给原生滚动；捏合及修饰键滚轮才截获，Safari 另提供连续手势事件。
+  view.addEventListener('wheel', ev => {
+    if (!ev.ctrlKey && !ev.metaKey) { saved = null; return; }
+    ev.preventDefault();
+    const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? view.clientHeight : 1;
+    if (pinch === null) zoom(scale * Math.exp(-ev.deltaY * unit * 0.008), ev.clientX, ev.clientY);
+  }, {passive: false});
+  view.addEventListener('gesturestart', ev => { ev.preventDefault(); pinch = scale; }, {passive: false});
+  view.addEventListener('gesturechange', ev => {
+    ev.preventDefault();
+    if (pinch !== null) zoom(pinch * ev.scale, ev.clientX, ev.clientY);
+  }, {passive: false});
+  view.addEventListener('gestureend', ev => { ev.preventDefault(); pinch = null; }, {passive: false});
+
+  // 仅在中键或空格加主键时捕获指针；普通点击、选字、复制与抽屉内的操作保持原生。
+  function setSpace(value) {
+    space = value; view.classList.toggle('pan-ready', value);
+  }
+  function endDrag() {
+    if (!drag) return;
+    const id = drag.id;
+    drag = null;
+    if (view.hasPointerCapture(id)) view.releasePointerCapture(id);
+    view.classList.remove('panning');
+    remember();
+  }
+  document.addEventListener('keydown', ev => {
+    // 复位属于整个看板，优先于表单和抽屉的空格拖动判断。
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === '0') { ev.preventDefault(); reset(false); return; }
+    if (S.open || ev.target.closest('input, textarea, select, [contenteditable="true"]')) return;
+    if (ev.code === 'Space' && !ev.target.closest('button, a, summary') && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+      ev.preventDefault(); setSpace(true);
+    }
+  }, true);
+  document.addEventListener('keyup', ev => { if (ev.code === 'Space') setSpace(false); });
+  window.addEventListener('blur', () => { setSpace(false); pinch = null; endDrag(); });
+  view.addEventListener('pointerdown', ev => {
+    if (drag) return;
+    panClick = ev.button === 1 || (space && ev.button === 0);
+    if (!panClick) return;
+    ev.preventDefault(); saved = null;
+    drag = {id: ev.pointerId, x: ev.clientX, y: ev.clientY, left: view.scrollLeft, top: view.scrollTop};
+    view.setPointerCapture(ev.pointerId); view.classList.add('panning');
+  });
+  view.addEventListener('pointermove', ev => {
+    if (drag && ev.pointerId === drag.id) place(drag.left - padX + drag.x - ev.clientX, drag.top - padY + drag.y - ev.clientY);
+  });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    view.addEventListener(type, ev => { if (drag && ev.pointerId === drag.id) endDrag(); });
+  }
+  // 个别浏览器在拖完后仍向原卡片派发点击；只拦这次指针合成的点击。
+  for (const type of ['click', 'auxclick']) {
+    view.addEventListener(type, ev => {
+      if (panClick && ev.detail) { ev.preventDefault(); ev.stopImmediatePropagation(); panClick = false; }
+    }, true);
+  }
+  // 鼠标手势连续缩放；按钮使用常用倍率，便于准确调到 50% 或 200%。
+  const stops = [0.25, 1/3, 0.5, 2/3, 0.75, 1, 1.25, 1.5, 2, 3, 4];
+  $('zoom-in').addEventListener('click', () => zoom(stops.find(value => value > scale + 0.0001) || 4));
+  $('zoom-out').addEventListener('click', () => zoom(stops.slice().reverse().find(value => value < scale - 0.0001) || 0.25));
+  $('zoom-fit').addEventListener('click', () => reset(true));
+  $('zoom-reset').addEventListener('click', () => reset(false));
+}
+document.addEventListener('DOMContentLoaded', initCanvas);
 
 // 切项目时立刻拉一次（不打乱 3 秒一次的节奏）
 async function poll0() {

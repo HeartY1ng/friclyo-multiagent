@@ -13,10 +13,13 @@ Agent 看板服务（只读）
 安全：只监听 127.0.0.1；只接受 GET；只允许看交付目录和 runs/ 里的文件；显示前把像密钥的字符串打码。
 兼容：macOS 自带的 Python 3.9，只用标准库。
 """
+import builtins
+import importlib.util
 import json
 from collections import OrderedDict
 import stat
 import os
+import unicodedata
 import re
 import math
 import selectors
@@ -28,7 +31,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+# 按本机日历计算周一零点，夏令时切换也按自然日归属。
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ---------- 1. 直接使用仓库公共库，配置与凭据只经过统一接口 ----------
@@ -40,6 +44,9 @@ import frclyo.config as config
 import frclyo.keys as keys
 import frclyo.ledger as ledger
 import frclyo.audit as audit
+# 与派活共用命令定位和环境过滤，只让 agy 自己处理登录。
+from frclyo.models import agy_path
+from frclyo.worker import agy_environment
 from frclyo.execution import directory, safe_read, RESULT_LIMIT, LOG_LIMIT, result_limit
 
 CONFIG = config.load()
@@ -72,13 +79,41 @@ def parse_iso(s):
         return None
 
 
-def read_json(path):
+def record_json(text):
+    """各 Python 版本的 C 解码器栈界限不同，统一隔离异常深的本机记录。"""
+    limit = 1000
+    if len(text) > limit and text.count('[') + text.count('{') > limit:
+        depth = 0
+        quoted = escaped = False
+        for char in text:
+            if quoted:
+                if escaped:
+                    escaped = False
+                elif char == '\\':
+                    escaped = True
+                elif char == '"':
+                    quoted = False
+            elif char == '"':
+                quoted = True
+            elif char in '[{':
+                depth += 1
+                if depth > limit:
+                    raise RecursionError('record nesting limit')
+            elif char in ']}':
+                depth -= 1
+    return json.loads(text)
+
+
+def read_json(path, failures=None):
     """读 JSON 文件；不存在或坏了返回 None（看板不因为一个坏文件整体挂掉）。"""
     try:
-        return json.loads(safe_read(path, RESULT_LIMIT).decode("utf-8"))
+        return record_json(safe_read(path, RESULT_LIMIT).decode("utf-8"))
     except FileNotFoundError:
         return None
     except Exception as exc:
+        # 扫回执时额外记录不可读的文件，区分尚未生成与已经漏读。
+        if failures is not None:
+            failures.append(path)
         log("跳过 JSON 文件：%s（%s）" % (path, type(exc).__name__))
         return None
 
@@ -138,6 +173,9 @@ def redact_obj(o):
         return [redact_obj(x) for x in o]
     if isinstance(o, dict):
         return {k: redact_obj(v) for k, v in o.items()}
+    # JSON 没有无穷和 NaN；其它来源的非有限数也只替换该值。
+    if isinstance(o, float) and not math.isfinite(o):
+        return None
     return o
 
 
@@ -222,7 +260,7 @@ def _cached_events(path, rel_base, costs_only):
     items, steps, cost = [], 0, None
     for number, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
         try:
-            e = json.loads(line)
+            e = record_json(line)
             if not isinstance(e, dict):
                 continue
             if not costs_only:
@@ -426,24 +464,39 @@ def norm_usage(u):
     """两家的用量字段不一样，统一输入、输出和缓存读写字段。"""
     if not isinstance(u, dict):
         return None
-    if "input_tokens" in u:   # Codex
-        out = {"输入": u.get("input_tokens") or 0, "输出": (u.get("output_tokens") or 0)}
-    elif "input" in u:        # OpenCode（思考也算输出）
-        out = {"输入": u.get("input") or 0, "输出": (u.get("output") or 0) + (u.get("reasoning") or 0)}
+    # 省略的可选分项按零计，显式给出的坏值保留为未知，避免波及其他分项。
+    if "input_tokens" in u or "output_tokens" in u:
+        out = {"输入": panel_number(u.get("input_tokens", 0)), "输出": panel_number(u.get("output_tokens", 0))}
+    elif "input" in u:
+        out = {"输入": panel_number(u["input"]), "输出": sum_counts(u.get(k, 0) for k in ("output", "reasoning"))}
     elif "cached_input_tokens" in u or "cache_write_input_tokens" in u:
         out = {"输入": 0, "输出": 0}
     else:
         return None
     for field, label in (("cached_input_tokens", "缓存读取"), ("cache_write_input_tokens", "缓存写入")):
         if field in u:
-            out[label] = u[field]
+            out[label] = panel_number(u[field])
     return out
+
+
+def sum_counts(values):
+    """逐次检查分项和加法结果，未知分项或溢出的合计在 JSON 中用 null 表示。"""
+    total = 0
+    for value in values:
+        if panel_number(value) is None:
+            return None
+        total = panel_number(total + value)
+        if total is None:
+            return None
+    return total
 
 
 def load_round(task, rnd, rdir, include_body=True):
     """读一轮状态；只需机器摘要时不读取任务正文和结果。"""
-    info = read_json(os.path.join(rdir, "运行信息.json")) or {}
-    rec = read_json(os.path.join(rdir, "回执.json"))
+    # 旧回执可能依赖运行信息识别工人；读取失败的轮次会让总数变成部分小计。
+    failures = []
+    info = read_json(os.path.join(rdir, "运行信息.json"), failures) or {}
+    rec = read_json(os.path.join(rdir, "回执.json"), failures)
     ev_path = os.path.join(rdir, "events.jsonl")
     card = (read_text(os.path.join(rdir, "任务.txt"), LOG_LIMIT) or "") if include_body else ""
     run_card = (read_text(os.path.join(RUNS, "%s-%s.txt" % (task, rnd)), LOG_LIMIT) or "") if include_body else ""
@@ -458,10 +511,15 @@ def load_round(task, rnd, rdir, include_body=True):
             start = os.path.getmtime(rdir)
         except Exception:
             start = None
+    # 旧回执可能只在运行信息里登记工人；agy 的本地日／周统计也要认出这些轮次。
+    src = rec or info
+    worker = src.get("工人") or info.get("工人") or ""
     end = parse_iso((rec or {}).get("结束"))
+    if rec and worker == "agy" and end is None:
+        end = panel_timestamp(rec.get("结束"))
     # 准备失败没有事件日志；旧回执也可能没有结束字段。
     # 使用固定的回执修改时间，不能用每次刷新的当前时间。
-    if end is None and (rec or {}).get("状态") == "准备失败":
+    if end is None and rec and (rec.get("状态") == "准备失败" or worker == "agy"):
         try:
             receipt_stat = os.stat(os.path.join(rdir, "回执.json"), follow_symlinks=False)
             if stat.S_ISREG(receipt_stat.st_mode):
@@ -487,16 +545,20 @@ def load_round(task, rnd, rdir, include_body=True):
         end = ev_mtime
 
     result = read_text(os.path.join(rdir, "结果.txt"), result_limit()) if include_body and state != "running" else None
-    src = rec or info
+    receipt_errors = (rec or {}).get("错误")
+    network_interrupted = (rec or {}).get("状态") == "网络中断" or (
+        isinstance(receipt_errors, list) and any(
+            isinstance(error, str) and error.startswith("网络中断：") for error in receipt_errors))
     return {
         "任务": task, "轮次": rnd, "目录": rdir, "状态": state,
-        "工人": src.get("工人") or "", "模型": src.get("模型") or "",
+        "工人": worker, "模型": src.get("模型") or "",
         "档位": src.get("思考档位") or src.get("变体") or info.get("档位") or "",
         "开始": start, "结束": end, "超时秒": timeout,
         "用量": norm_usage((rec or {}).get("用量")), "退出码": (rec or {}).get("退出码"),
         "标题": card_title(run_card) or card_title(card), "项目": card_project(run_card) or card_project(card),
         "需输入": needs_input(result), "有结果": result is not None,
-        "_ev": ev_path, "_result": result,
+        "网络中断": network_interrupted,
+        "_ev": ev_path, "_result": result, "_漏读": bool(failures),
     }
 
 
@@ -538,6 +600,9 @@ def round_order(name):
     return (1, int(name[1:]), name) if re.fullmatch(r"r[0-9]+", name) else (0, 0, name)
 
 
+PARTIAL_SCAN = "部分交付子目录或回执读取失败"
+
+
 def scan_rounds(task_id=None, selected_round=None):
     """扫一遍交付目录，返回所有轮次。读不到目录时返回错误说明。"""
     rounds = []
@@ -550,31 +615,48 @@ def scan_rounds(task_id=None, selected_round=None):
         return [], "看板读不到交付目录（macOS 没给 python3 访问「文稿」的权限）：到 系统设置 → 隐私与安全性 → 文件和文件夹 里允许"
     except FileNotFoundError:
         return [], "交付目录不存在：" + DELIVER
-    for t in names:
+    except OSError as exc:
+        return [], "读交付目录出错：%s" % type(exc).__name__
+
+    def subdirs(parent, entries):
+        # lstat 区分普通文件、链接和无法检查的目录，权限错误不能悄悄算作空目录。
+        nonlocal err
+        result = []
+        for entry in entries:
+            if entry.startswith("."):
+                continue
+            try:
+                if stat.S_ISDIR(os.lstat(os.path.join(parent, entry)).st_mode):
+                    result.append(entry)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                err = PARTIAL_SCAN
+        return result
+
+    for t in subdirs(DELIVER, names):
         tdir = os.path.join(DELIVER, t)
-        if t.startswith(".") or os.path.islink(tdir) or not os.path.isdir(tdir):
-            continue
         try:
-            subs = sorted(os.listdir(tdir))
-        except Exception:
+            subs = subdirs(tdir, sorted(os.listdir(tdir)))
+        except OSError:
+            err = PARTIAL_SCAN
             continue
-        subs = [r for r in subs if not r.startswith(".")
-                and not os.path.islink(os.path.join(tdir, r)) and os.path.isdir(os.path.join(tdir, r))]
         latest = max(subs, key=round_order, default=None)
         selected = selected_round if selected_round in subs else latest
         for r in subs:
             rdir = os.path.join(tdir, r)
-            if r.startswith(".") or os.path.islink(rdir) or not os.path.isdir(rdir):
-                continue
             try:
                 # 切到旧轮时仍保留最新轮的标题/需输入状态，避免任务总状态跟着选择变化。
                 rounds.append(load_round(t, r, rdir, include_body=task_id is None or r in (selected, latest)))
+                if rounds[-1].get("_漏读"):
+                    err = PARTIAL_SCAN
             except Exception as e:
+                err = PARTIAL_SCAN
                 rounds.append({"任务": t, "轮次": r, "目录": rdir, "状态": "interrupted", "工人": "", "模型": "",
                                "档位": "", "开始": None, "结束": None, "超时秒": None, "用量": None, "退出码": None,
                                "标题": "", "项目": "", "需输入": None, "有结果": False,
                                "_ev": "", "_result": None, "_err": str(e)})
-    return rounds, None
+    return rounds, err
 
 
 def read_perf():
@@ -584,7 +666,7 @@ def read_perf():
         with open(PERF, "rb") as f:
             for number, line in enumerate(f, 1):
                 try:
-                    d = json.loads(line.decode("utf-8"))
+                    d = record_json(line.decode("utf-8"))
                     if not isinstance(d, dict):
                         raise ValueError("record is not an object")
                     out[(d.get("任务号"), d.get("轮次"))] = d
@@ -600,11 +682,13 @@ def read_perf():
 
 
 # ---------- 6. 实时健康条：独立查询线程、回执监测与成功值缓存 ----------
-HEALTH = {"codex": None, "余额": [], "日审": None}
+# 两家订阅额度各有快照，读页面只复制快照。
+HEALTH = {"agy": None, "codex": None, "余额": [], "日审": None}
 _health_lock = threading.Lock()
 AUDIT_INTERVAL = 3600  # 日审启动时立即运行，此后每小时一次。
 HEALTH_INTERVAL = 60
 QUERY_TIMEOUT = 15
+AGY_TIMEOUT = 20  # agy usage 最长等待秒数。
 
 
 class HealthQueryError(Exception):
@@ -720,6 +804,88 @@ def check_codex_quota():
             p.wait()
             p.stdin.close()
             p.stdout.close()
+
+
+def parse_agy_quota(output):
+    """按制表符读四列，保留最后一列的空值；任一坏行都不能冒充完整额度。"""
+    try:
+        lines = output.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        raise HealthQueryError("输出不是有效 UTF-8")
+    windows = []
+    for line in lines:
+        if not line.strip():
+            continue
+        fields = [part.strip() for part in line.split("\t")]
+        if len(fields) != 4:
+            raise HealthQueryError("输出格式无法识别")
+        group, name, percent, reset = fields
+        if (not group or not name or not group.isprintable() or not name.isprintable()
+                or not re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]+)?%", percent)):
+            raise HealthQueryError("输出格式无法识别")
+        remaining = float(percent[:-1])
+        stamp = panel_timestamp(reset)
+        if remaining > 100 or (reset and stamp is None):
+            raise HealthQueryError("百分比或重置时间无效")
+        windows.append({"模型组": group, "名字": name, "剩余": remaining, "重置": stamp})
+    if not windows:
+        raise HealthQueryError("未返回额度窗口")
+    return windows
+
+
+def check_agy_quota(stop_event=None):
+    """运行唯一的只读子命令，限制等待时间和输出量，避免坏 CLI 占满看板资源。"""
+    path = agy_path(CONFIG)
+    if not path:
+        raise HealthQueryError("找不到可执行的 agy 命令")
+    deadline = time.monotonic() + AGY_TIMEOUT
+
+    def interval():
+        # 每次最多睡一小段，停服和 20 秒总限时都能打断读管道或等待退出。
+        if stop_event is not None and stop_event.is_set():
+            raise HealthQueryError("看板正在关闭")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError()
+        return min(0.1, left)
+
+    interval()
+    try:
+        # 固定的本地组长等待 agy 后继续存活；即使命令极快退出也能安全清理同组后代。
+        proc = subprocess.Popen([sys.executable, "-I", "-S", os.path.join(HERE, "agy_usage.py"), path],
+                                env=agy_environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, start_new_session=True)
+    except FileNotFoundError:
+        raise HealthQueryError("找不到可执行的 agy 命令")
+    try:
+        # 按块读取：半行、关闭输出后不退出、派生进程占着管道，都受同一截止时间约束。
+        output = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                if not selector.select(interval()):
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 8192)
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if len(output) > 65536:
+                    raise HealthQueryError("额度输出过大")
+        # 组长先写一个结果字节再关输出，读到 EOF 时结果已就绪。
+        if proc.stderr.read(1) != b"0":
+            raise HealthQueryError("命令退出异常")
+    finally:
+        # 组长尚未被回收，数字组号不能被新进程复用；先结束整组，再回收组长。
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
+            proc.wait()
+    return {"窗口": parse_agy_quota(output), "更新时间": now()}
 
 
 def _get_json(url, key, *, raw_auth=False):
@@ -860,15 +1026,23 @@ def _merge_health(old, fresh):
     return result
 
 
-def refresh_health(kind):
+def refresh_health(kind, stop_event=None):
     """网络查询在锁外执行，页面不会因接口慢而阻塞；提交时按 provider 保留旧余额。"""
-    if kind == "codex":
+    # 两个额度通道互不等待，失败原因也只写入自己的缓存。
+    if kind in ("codex", "agy"):
         try:
-            fresh = check_codex_quota()
+            fresh = check_codex_quota() if kind == "codex" else check_agy_quota(stop_event)
         except Exception as exc:
             fresh = {"错误": _query_error(exc)}
         with _health_lock:
-            HEALTH["codex"] = _merge_health(HEALTH["codex"], fresh)
+            # 只比较同一账户前后实际返回的复合键；沿用缺失窗口最后一次出现的时刻。
+            if kind == "agy" and "窗口" in fresh:
+                old = HEALTH.get(kind) or {}
+                keys = {(row["模型组"], row["名字"]) for row in fresh["窗口"]}
+                for row in old.get("窗口", []):
+                    if (row["模型组"], row["名字"]) not in keys:
+                        fresh["窗口"].append(dict(row, 本次未返回=True, 更新时间=row.get("更新时间", old["更新时间"])))
+            HEALTH[kind] = _merge_health(HEALTH.get(kind), fresh)
     elif kind == "audit":
         # 日审与额度查询独立；异常明确显示失败，不能让健康条误报正常。
         try:
@@ -935,7 +1109,8 @@ def receipt_snapshot(previous=None):
                                     continue
                             if file_signature(path, RESULT_LIMIT) != signature:
                                 continue
-                            if worker not in ("codex", "opencode"):
+                            # agy 回执也参与轮次刷新，但不会触发额度通道。
+                            if worker not in ("codex", "opencode", "agy"):
                                 worker = None
                                 log("跳过一轮回执：元信息读取失败（%s）" %
                                     os.path.relpath(path, os.path.dirname(DELIVER)))
@@ -956,7 +1131,7 @@ class HealthMonitor:
     """每个查询通道独立计时；回执事件会唤醒线程，查询中的事件留到下一次处理。"""
     def __init__(self):
         self.stop_event = threading.Event()
-        self.events = {kind: threading.Event() for kind in ("codex", "balances", "audit")}
+        self.events = {kind: threading.Event() for kind in ("codex", "agy", "balances", "audit")}
         self.seen = receipt_snapshot() or {}
         self.threads = []
 
@@ -967,7 +1142,8 @@ class HealthMonitor:
         # 首次已有回执仅作基线，启动时两个查询线程本来就会立即查一次。
         if self.seen is not None:
             for path, (signature, worker) in current.items():
-                if self.seen.get(path) != (signature, worker):
+                # agy 按分钟定时查询；密集回执仍只更新本地用量。
+                if worker != "agy" and self.seen.get(path) != (signature, worker):
                     self.events["codex" if worker == "codex" else "balances"].set()
         self.seen = current
 
@@ -980,7 +1156,7 @@ class HealthMonitor:
                 return
             trigger.clear()
             due = time.monotonic() + (AUDIT_INTERVAL if kind == "audit" else HEALTH_INTERVAL)
-            refresh_health(kind)
+            refresh_health(kind, self.stop_event)
 
     def watch_loop(self):
         while not self.stop_event.wait(1):
@@ -990,14 +1166,16 @@ class HealthMonitor:
                 log("回执监测遇到坏数据；下次继续扫描")
 
     def start(self):
-        for target, args in [(self.watch_loop, ()), (self.query_loop, ("codex",)), (self.query_loop, ("audit",))] + (
-                [(self.query_loop, ("balances",))] if CHECK_BALANCE else []):
+        # 每个来源各用一个线程；慢 agy 不推迟 Codex、日审或余额。
+        jobs = [(self.watch_loop, ())] + [(self.query_loop, (kind,)) for kind in self.events
+                                          if kind != "balances" or CHECK_BALANCE]
+        for target, args in jobs:
             thread = threading.Thread(target=target, args=args, daemon=True)
             self.threads.append(thread)
             thread.start()
 
     def stop(self):
-        """用于服务退出与测试回收；唤醒等待线程，不强行中断正在结束的限时查询。"""
+        """用于服务退出与测试回收；唤醒等待线程，agy 查询也检查同一个停止标记并回收进程组。"""
         self.stop_event.set()
         for event in self.events.values():
             event.set()
@@ -1050,7 +1228,40 @@ def default_project(task):
     return "测试与验收"
 
 
-def build_tasks(task_id=None, selected_round=None):
+TAKEOVER_MARK = "临时接手"
+
+
+def takeover_name(rest):
+    """"由 X 临时接手"里取 X：句式结尾的"临时接手"后面必须是句子结尾、标点或空白，
+    这样对话名本身含"临时接手"（如"临时接手讨论组"）也不会被截断。"""
+    start = 0
+    while True:
+        i = rest.find(TAKEOVER_MARK, start)
+        if i < 0:
+            return ""
+        after = i + len(TAKEOVER_MARK)
+        # 结尾 = 句子结束、任何 Unicode 标点（P 类）或空白（含全角空格、回车、省略号等），不再手写枚举
+        if after == len(rest) or rest[after].isspace() or unicodedata.category(rest[after]).startswith("P"):
+            return rest[:i].strip()
+        start = i + 1
+
+
+def task_conversation(card, default):
+    """只认备注开头的固定句式；名称原样保留，仅去掉首尾空白。"""
+    if card and card.get("数据源") == "账本":
+        for event in reversed(card.get("事件") or []):
+            if event.get("类型") != "备注":
+                continue
+            text = event.get("内容", {}).get("内容")
+            if not isinstance(text, str) or not text.startswith("由"):
+                continue
+            name = takeover_name(text[1:])
+            if name:
+                return name
+    return default
+
+
+def build_tasks(task_id=None, selected_round=None, scan=None):
     """把看板卡片、交付轮次、表现记录按任务号合并成任务列表。"""
     errors = []
     cards = {}
@@ -1059,7 +1270,7 @@ def build_tasks(task_id=None, selected_round=None):
         cards = read_ledger()
     except Exception as e:
         errors.append("读账本失败：%s" % e)
-    rounds, err = scan_rounds(task_id, selected_round)
+    rounds, err = scan if scan is not None else scan_rounds(task_id, selected_round)
     if err:
         errors.append(err)
     perf = read_perf()
@@ -1088,7 +1299,11 @@ def build_tasks(task_id=None, selected_round=None):
         last = t["轮次"][-1] if t["轮次"] else None
         t["标题"] = (c and c["标题"]) or next((r["标题"] for r in reversed(t["轮次"]) if r["标题"]), "") or t["任务"]
         t["项目"] = (c and c["项目"]) or task_card_project(t["任务"], t["轮次"]) or default_project(t["任务"])
-        t["负责对话"] = projects.get(t["项目"], "未登记")
+        default_owner = projects.get(t["项目"], "未登记")
+        takeover = task_conversation(c, None)
+        # 备注开头的"由 X 临时接手"是大脑有意写的，直接采用；临时接手的对话不一定在项目表里，不再校验
+        t["负责对话"] = default_owner if takeover is None else takeover
+        t["接手提示"] = ""
         # 账本完成结论是主数据；即使表现记录相反也必须覆盖最新一轮。
         if last and c and c.get("数据源") == "账本" and c["状态"] == "done":
             last["验收"] = c["结论"]
@@ -1131,6 +1346,8 @@ def task_status(t):
         if last["验收"]:
             return last["验收"], "bad"
         if last["状态"] in VERDICT_TEXT:
+            if last.get("网络中断"):
+                return "网络中断", "bad"
             return VERDICT_TEXT[last["状态"]], "bad"
         if c and c["状态"] == "done":
             return "已完成", "ok"
@@ -1359,7 +1576,8 @@ def dispatch_tokens(row):
     usage = row.get('用量')
     if not isinstance(usage, dict):
         return None
-    if row.get('工人') == 'codex':
+    # agy 回执映射为相同 token 名；订阅不增加费用估算。
+    if row.get('工人') in ('codex', 'agy'):
         fields = ('input_tokens', 'output_tokens')
     elif row.get('工人') == 'opencode':
         total = panel_number(usage.get('total'))
@@ -1548,8 +1766,30 @@ def release_dispatch_panel(tasks):
     return {'发布': release_panel(root), '派活': dispatch_panel(root, tasks)}
 
 
+def agy_receipt_usage(tasks, at):
+    """在现有轮次快照中按本地结束日期累加；所有项目共用一个订阅账户。"""
+    today = datetime.fromtimestamp(at).replace(hour=0, minute=0, second=0, microsecond=0)
+    day_start = today.timestamp()
+    week_start = (today - timedelta(days=today.weekday())).timestamp()
+    totals = {"今天": 0, "本周": 0}
+    for task in tasks.values():
+        for row in task["轮次"]:
+            end = row.get("结束")
+            if row.get("工人") != "agy" or end is None or not week_start <= end <= at:
+                continue
+            # 输入、输出已经包括缓存与思考的子项；只累计已记录的数字。
+            usage = row.get("用量") or {}
+            count = sum_counts(usage.get(key) for key in ("输入", "输出"))
+            totals["本周"] = sum_counts((totals["本周"], count))
+            if end >= day_start:
+                totals["今天"] = sum_counts((totals["今天"], count))
+    return totals
+
+
 def build_state(project=None):
-    tasks, errors = build_tasks()
+    # 同一扫描既供任务列表也供全账户用量；账本错误只进入原提醒区。
+    scan = scan_rounds()
+    tasks, errors = build_tasks(scan=scan)
     # 费用摘要随仍存在的轮次保留；不能因固定容量在大量静态轮次间反复淘汰/重读。
     # 扫描失败时保留缓存，避免短暂目录错误清空整个基线。
     if not errors:
@@ -1577,6 +1817,8 @@ def build_state(project=None):
         c = t["看板"]
         last = t["轮次"][-1] if t["轮次"] else None
         target = conversation_target(t["负责对话"])
+        if t.get("接手提示"):
+            target += "（%s）" % t["接手提示"]
         ledger_card = c and c.get("数据源") == "账本"
         terminal = ledger_card and c["状态"] in ("done", "dropped")
         base = {"任务": t["任务"], "标题": t["标题"], "项目": t["项目"], "负责对话": t["负责对话"]}
@@ -1612,6 +1854,10 @@ def build_state(project=None):
                 attention.append(dict(base, 级别="red", 轮次=last["轮次"], 键="intr:%s:%s" % (t["任务"], last["轮次"]),
                                       事情="工人中断了，没有交回执", 细节="%s · %s，进程已经不在了" % (last["工人"], last["模型"]),
                                       怎么办="把中断情况%s，请查原因、重开一轮" % target))
+            elif last and last.get("网络中断") and last["验收"] is None:
+                attention.append(dict(base, 级别="amber", 轮次=last["轮次"], 键="network:%s:%s" % (t["任务"], last["轮次"]),
+                                      事情="工人网络中断", 细节="交付可能已写好，可复查或重派",
+                                      怎么办="把断网情况%s；交付可能已写好，可复查或重派" % target))
             elif last and last["需输入"]:
                 attention.append(dict(base, 级别="amber", 轮次=last["轮次"], 键="input:%s:%s" % (t["任务"], last["轮次"]),
                                       事情="工人停下来等输入", 细节=redact(last["需输入"]),
@@ -1639,17 +1885,21 @@ def build_state(project=None):
             continue
         verdict, level = task_status(t)
         secs = sum(((r["结束"] or r["开始"] or 0) - (r["开始"] or 0)) for r in t["轮次"] if r["开始"])
-        tok_in = sum((r["用量"] or {}).get("输入", 0) for r in t["轮次"])
-        tok_out = sum((r["用量"] or {}).get("输出", 0) for r in t["轮次"])
+        # 订阅标记涵盖 agy；金额仍为空，页面明确显示订阅额度。
+        counts = [r["用量"][key] for r in t["轮次"] if r["用量"] for key in ("输入", "输出")]
         recent.append(dict(base, 结论=verdict, 结论级别=level, 轮次=last and last["轮次"], 轮数=len(t["轮次"]),
                            工人=(last or {}).get("工人") or (c and c["派给"]) or "", 模型=(last or {}).get("模型") or "",
                            档位=(last or {}).get("档位") or "", 用时秒=round(secs) if secs else None,
-                           tokens=(tok_in + tok_out) or None, 费用=None, 订阅=any(r["工人"] == "codex" for r in t["轮次"]),
+                           tokens=sum_counts(counts) if counts else None, 费用=None, 订阅=any(r["工人"] in ("codex", "agy") for r in t["轮次"]),
                            结束=t["最近活动"]))
 
     # ④ 健康：额度、余额、日审；有问题的同时放进"要你处理"
     with _health_lock:
         health = json.loads(json.dumps(HEALTH))
+    # 额度失败仍能显示已记录用量；目录读取失败时保留“未知”。
+    health["agy用量"] = agy_receipt_usage(tasks, t_now) if scan[1] in (None, PARTIAL_SCAN) else None
+    if scan[1] == PARTIAL_SCAN:
+        health["agy用量"]["部分"] = True
     q = health.get("codex")
     for window in ((q.get("窗口") or [q]) if q else []):
         if isinstance(window.get("已用"), (int, float)) and window["已用"] >= 90:
@@ -1664,14 +1914,16 @@ def build_state(project=None):
                               "细节": "还剩 ¥%.2f" % b["余额"], "怎么办": "要继续用就去官网充值；不充值的话，派活时会避开它"})
     a = health.get("日审")
     if a:
+        warnings = a.get("提醒") or []
+        a["已豁免"] = [x for x in warnings if x.startswith("⚠️ 回执例外已说明：")]
+        a["提醒"] = [x for x in warnings if not x.startswith("⚠️ 回执例外已说明：")]
         for x in a.get("问题") or []:
             attention.append({"级别": "red", "键": "audit-bad:" + x, "事情": "日审发现问题", "细节": x,
                               "怎么办": "把这句话发到负责这个项目的对话，请查原因"})
         for x in a.get("提醒") or []:
-            explained = x.startswith("⚠️ 回执例外已说明：")
             attention.append({"级别": "gray", "键": "audit-warn:" + x,
-                              "事情": "回执例外已说明" if explained else "待你决定", "细节": x,
-                              "怎么办": "原因已登记在账本备注中" if explained else "想好了发到负责这个项目的对话"})
+                              "事情": "待你决定", "细节": x,
+                              "怎么办": "想好了发到负责这个项目的对话"})
         if a.get("错误"):
             errors.append(a["错误"])
     for e in errors:
@@ -1743,6 +1995,7 @@ def build_task(task_id, selected_round=None):
         })
     verdict, level = task_status(t)
     return {"任务": t["任务"], "标题": t["标题"], "项目": t["项目"], "负责对话": t["负责对话"], "结论": verdict, "结论级别": level,
+            "接手提示": t.get("接手提示", ""),
             "看板": redact_obj(t["看板"]), "当前轮次": selected_round, "轮次": out_rounds}
 
 
@@ -1767,6 +2020,54 @@ def read_round_file(task_id, rnd, rel):
 
 
 # ---------- 8. 网页服务 ----------
+def _load_taskboard():
+    """从启动时的真实版本按依赖顺序装入预览代码，不占用进程里的同名模块。"""
+    names = ("_task_ledger", "_task_logic", "_task_activity", "candidate",
+             "adapter", "records", "state", "quota_view", "preview")
+    modules = {}
+
+    # 只在这组模块内解析预览的绝对导入。标准库仍走正常导入，不切换全局搜索路径。
+    def local_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if level == 0 and name in names:
+            return modules[name]
+        return builtins.__import__(name, globals, locals, fromlist, level)
+
+    # Candidate 初始化会关闭独立预览的后台查询。给它单独的环境表，只带入正式
+    # 配置已核定的数据根，让原有根目录校验继续生效，同时不改看板或子进程的环境。
+    class LocalOS:
+        environ = {"FRCLYO_HOME": os.path.dirname(LEDGER)}
+
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+    # 只按固定清单和 HERE 取源码。路径不取自请求或工作目录，也不注册到 sys.modules。
+    for name in names:
+        path = os.path.join(HERE, "taskboard", name + ".py")
+        spec = importlib.util.spec_from_file_location("_board_taskboard_" + name, path)
+        module = importlib.util.module_from_spec(spec)
+        module.__builtins__ = dict(vars(builtins), __import__=local_import)
+        spec.loader.exec_module(module)
+        if name == "candidate":
+            module.os = LocalOS()
+        modules[name] = module
+    return modules["preview"], modules["quota_view"]
+
+
+def _taskboard_quota(root):
+    # 同一进程、同一数据根。只在锁内摘取有限字段，格式化不阻塞健康更新。
+    with _health_lock:
+        snapshot = _quota_view.snapshot(HEALTH)
+    return _quota_view.rows(snapshot)
+
+
+# 只创建读取入口，不启动预览服务。首次请求才建读取器，图表的可变缓存单独串行使用。
+_preview, _quota_view = _load_taskboard()
+_taskboard_state = _preview.source(quota=_taskboard_quota)
+_taskboard_lock = threading.Lock()
+_taskboard_api = "/api/taskboard/state"
+_taskboard_routes = ("/", "/index.html", _taskboard_api)
+
+
 _state_cache = {}
 _state_lock = threading.Lock()
 
@@ -1831,16 +2132,69 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def _json(self, obj, code=200):
-        self._send(code, json.dumps(redact_obj(obj), ensure_ascii=False), "application/json; charset=utf-8")
+        self._send(code, json.dumps(redact_obj(obj), ensure_ascii=False, allow_nan=False), "application/json; charset=utf-8")
+
+    # 复用预览响应头及固定错误体。仅图表路由处理非 GET 和错误，旧接口保留原状态码。
+    reply = _preview.PreviewHandler.reply
+
+    def send_error(self, code, message=None, explain=None):
+        if getattr(self, "path", "").partition("?")[0] in _taskboard_routes:
+            return _preview.PreviewHandler.send_error(self, code, message, explain)
+        return super().send_error(code, message, explain)
+
+    def _taskboard_get(self):
+        # 按预览约束复核原始请求行，防止标准库归一化路径后误接收非标准请求。
+        if (self.request_version not in ("HTTP/1.0", "HTTP/1.1")
+                or self.requestline != "GET %s %s" % (self.path, self.request_version)
+                or len(self.path) > 320):
+            return self.send_error(400)
+        # 用已经过正式白名单校验的本次地址核对来源。两个本机别名也不可混用。
+        if not _preview.same_origin(self.headers, self.headers["Host"]):
+            return self.send_error(403)
+
+        # 只改响应中的唯一取数地址。模板变化时拒绝误接旧接口，磁盘原件供离线和独立预览。
+        if self.path in ("/", "/index.html"):
+            try:
+                data = _preview.fixed_file(_preview.INDEX, 16 * 1024 * 1024)
+            except Exception:
+                return self.reply(503, _preview.UNAVAILABLE)
+            if (data.count(b"fetch(") != 1 or data.count(b"/api/state") != 1
+                    or b"fetch('/api/state'" not in data):
+                return self.reply(503, _preview.UNAVAILABLE)
+            data = data.replace(b"/api/state", _taskboard_api.encode("ascii"), 1)
+            return self.reply(200, data, "text/html")
+
+        # 原样保留查询串交给预览校验，避免解析后丢失重复参数或空值。
+        if self.path.partition("?")[0] != _taskboard_api:
+            return self.send_error(404)
+        try:
+            selected = _preview.requested_id("/api/state" + self.path[len(_taskboard_api):])
+        except ValueError:
+            return self.send_error(400)
+
+        # 在锁内完成读取和快照编码，释放后再写响应。沿用图表脱敏结果，不经旧数据接口。
+        try:
+            with _taskboard_lock:
+                data = json.dumps(_taskboard_state(selected), ensure_ascii=False,
+                                  allow_nan=False, separators=(",", ":")).encode("utf-8")
+        except Exception:
+            return self.reply(503, _preview.UNAVAILABLE)
+        return self.reply(200, data)
 
     def do_GET(self):
+        # 所有 GET 共用原主机校验。图表的拒绝响应也沿用预览，原接口保留原响应。
+        chart = self.path.partition("?")[0] in _taskboard_routes
         if not self._host_ok():
+            if chart:
+                return self.send_error(403)
             return self._send(403, "只允许用 http://127.0.0.1:%d 访问" % PORT, "text/plain; charset=utf-8")
+        if chart:
+            return self._taskboard_get()
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         arg = lambda k: (q.get(k) or [""])[0]
         try:
-            if u.path in ("/", "/index.html"):
+            if u.path == "/classic":
                 html = read_text(os.path.join(HERE, "index.html"), 2_000_000) or "index.html 不见了"
                 return self._send(200, html.replace("__PORT__", str(PORT)), "text/html; charset=utf-8")
             if u.path == "/api/state":
@@ -1879,14 +2233,28 @@ def main():
         log("端口 %d 被占用，看板可能已经在运行：%s" % (PORT, e))
         sys.exit(1)
     srv.daemon_threads = True
-    monitor = health_loop() if BACKGROUND else None
-    log("看板已启动：http://127.0.0.1:%d" % PORT)
+    # 信号处理器只置标记，不在主线程持锁或启动线程的中途抛异常。
+    stopping = False
+
+    def request_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    previous = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+    monitor = None
     try:
-        srv.serve_forever()
+        monitor = health_loop() if BACKGROUND and not stopping else None
+        log("看板已启动：http://127.0.0.1:%d" % PORT)
+        srv.timeout = 0.2
+        while not stopping:
+            srv.handle_request()
     finally:
+        # 主循环结束后无人再接收请求；通知查询线程取消并等待它完成回收。
         srv.server_close()
         if monitor:
             monitor.stop()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 if __name__ == "__main__":

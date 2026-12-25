@@ -63,7 +63,9 @@ else:
 # 工人目录里的伪造事件不能覆盖宿主捕获；这次仍应完成。
 (run / 'events.jsonl').write_text('forged worker event')
 (run / 'probe-report.json').write_text(json.dumps(checks, ensure_ascii=False))
+print(json.dumps({'type': 'step_start'}), flush=True)
 print(json.dumps({'type': 'text', 'part': {'text': 'HOST_PROBE_OK'}}), flush=True)
+print(json.dumps({'type': 'step_finish', 'part': {'reason': 'stop'}}), flush=True)
 sys.exit(0 if all(checks.values()) else 1)
 '''
 PROXY = '''import signal, sys, time

@@ -1,17 +1,45 @@
 """统一读取配置：缺字段补默认，错误配置明确失败，不静默降低隔离。"""
 import copy
+import ipaddress
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
+import stat
 import tempfile
 import warnings
+
+
+def loopback_http_proxy(value):
+    """只接受无认证、无路径的回环 HTTP 代理；不用 DNS，避免 localhost 被改写。"""
+    if value == '':
+        return None
+    # 完整匹配排除空白、路径、查询、片段和用户信息；IPv6 必须有方括号。
+    # 端口最多 64 个 ASCII 数字，容纳前导零并限制超长输入。
+    match = re.fullmatch(r'http://(127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|\[[0-9A-Fa-f:]+\]):([0-9]{1,64})', value) if isinstance(value, str) else None
+    if match:
+        # 先去零再限制有效位数，整数转换最多处理五位；全零仍按无效端口处理。
+        digits = match.group(2).lstrip('0')
+        host = match.group(1).strip('[]')
+        port = int(digits) if 1 <= len(digits) <= 5 else 0
+        try:
+            address = ipaddress.ip_address(host)
+            if address.is_loopback and 1 <= port <= 65535:
+                return str(address), port
+        except ValueError:
+            pass
+    # 不回显原值，误填的密码也不会进入日志或进程参数。
+    import sys
+    print('已忽略无效的 codex.proxy：仅支持回环 IP、数字端口且无认证和路径的 HTTP 代理', file=sys.stderr)
+    return None
 
 
 # 提供方集合显式配置时以用户列出的键为准；已有家只补齐缺失字段。
 DEFAULTS = {
     "version": 1, "board_port": 8789,
     "codex": {"proxy": "", "default_fast": True},
+    # agy 空路径按 PATH、~/.gemini/bin/agy 查找，不增加启用开关。
+    "agy": {"path": ""},
     "providers": {
         "deepseek": {"opencode_family": "deepseek", "api_host": "api.deepseek.com", "balance_api": "deepseek"},
         "moonshotai-cn": {"opencode_family": "moonshotai-cn", "api_host": "api.moonshot.cn", "balance_api": "moonshot"},
@@ -22,11 +50,56 @@ DEFAULTS = {
 }
 
 
+def _windows_parts(value):
+    """先做纯文本检查，尤其不能让 UNC 或设备路径先触发一次文件系统查询。"""
+    path = PureWindowsPath(value)
+    if not path.root or not re.fullmatch(r"[A-Za-z]:", path.drive):
+        raise ValueError("Windows 数据路径必须是带盘符的本地绝对路径")
+    for name in path.parts[1:]:
+        # 同时挡住 NTFS 备用数据流、设备别名和结尾点/空格造成的同名路径。
+        base = name.partition(".")[0].rstrip(" ").upper()
+        if (name.endswith((" ", ".")) or re.search(r'[<>:"|?*\x00-\x1f]', name)
+                or re.fullmatch(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])", base)):
+            raise ValueError("Windows 数据路径含有设备名或非法文件名")
+    return path.parts
+
+
+def check_local_path(path):
+    """校验现有前缀，允许尚未创建的叶子。操作前调用，禁止跟随 Windows 目录联接。"""
+    path = Path(path)
+    if os.name != "nt":
+        return path
+    parts = _windows_parts(path)
+    current = Path(parts[0])
+    for name in parts[1:]:
+        current /= name
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            break
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("Windows 数据路径不能包含链接或重解析点")
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            raise ValueError("Windows 数据文件不能有其他硬链接")
+    return path
+
+
+def publish_new(temporary, target):
+    """临时文件与目标在同目录。Windows 的 rename 已保证目标存在时失败。"""
+    if os.name == "nt":
+        os.rename(temporary, check_local_path(target))
+    else:
+        os.link(temporary, target)
+
+
 def _path(value, field):
     """路径规范成绝对路径，拒绝会破坏 shell/沙箱配置的控制字符。"""
     if not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
         raise ValueError("配置路径无效：" + field)
-    return str(Path(value).expanduser().absolute())
+    path = Path(value).expanduser()
+    if os.name == "nt" and (path.drive or path.root) and not path.is_absolute():
+        raise ValueError("配置路径缺少盘符或根目录：" + field)
+    return str(path.absolute())
 
 
 def codex_home():
@@ -36,9 +109,16 @@ def codex_home():
 
 def root_dir():
     """唯一根目录来自环境；规范别名，避免权限规则使用两种路径。"""
-    root = Path(_path(os.environ.get("FRCLYO_HOME", "~/AgentWork"), "FRCLYO_HOME")).resolve()
+    root = check_local_path(_path(os.environ.get("FRCLYO_HOME", "~/AgentWork"), "FRCLYO_HOME")).resolve()
     forbidden = (Path.home() / "Desktop", Path.home() / "Documents",
                  Path.home() / "Library/Mobile Documents", Path.home() / "Library/CloudStorage")
+    if os.name == "nt":
+        # 不把任务资料意外存入 Windows 默认同步区。POSIX 限制保持不变。
+        synced = [Path.home() / "OneDrive"]
+        synced.extend(Path(os.environ[key]) for key in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer")
+                      if os.environ.get(key))
+        if root == Path(root.anchor) or any(root.is_relative_to(p) for p in synced):
+            raise ValueError("Windows 数据根目录不能是整盘或 OneDrive 目录")
     if (root / ".git").exists() or any(root.is_relative_to(p.resolve()) for p in forbidden):
         raise ValueError("根目录不能是 git 仓库，也不能位于桌面、文稿或云盘目录")
     return root
@@ -47,10 +127,10 @@ def root_dir():
 def config_file(for_write=False):
     """测试覆盖优先；仅读取允许回退，写入永远采用新位置。"""
     if "FRCLYO_CONFIG" in os.environ:
-        return Path(_path(os.environ["FRCLYO_CONFIG"], "FRCLYO_CONFIG"))
-    current = root_dir() / "配置/config.json"
+        return check_local_path(_path(os.environ["FRCLYO_CONFIG"], "FRCLYO_CONFIG"))
+    current = check_local_path(root_dir() / "配置/config.json")
     legacy = Path.home() / ".frclyo/config.json"
-    return legacy if not for_write and not current.exists() and legacy.exists() else current
+    return legacy if not for_write and not current.exists() and check_local_path(legacy).exists() else current
 
 
 def migration_needed():
@@ -62,7 +142,8 @@ def load():
     """返回独立字典；每次读取，允许调用方修改返回值而不污染默认值。"""
     path = config_file()
     try:
-        with open(path, encoding="utf-8") as stream:
+        # Windows PowerShell 的 UTF-8 文本可能自带 BOM，写回仍统一使用无 BOM 的 UTF-8。
+        with open(path, encoding="utf-8-sig" if os.name == "nt" else "utf-8") as stream:
             given = json.load(stream)
     except FileNotFoundError:
         given = {}
@@ -87,6 +168,14 @@ def _normalize(given, warn_legacy=True):
     cfg["codex"] = dict(DEFAULTS["codex"], **cfg["codex"])
     if not isinstance(cfg["codex"]["proxy"], str) or type(cfg["codex"]["default_fast"]) is not bool:
         raise ValueError("codex.proxy 必须为文字，default_fast 必须为布尔值")
+    # 路径由用户配置；拒绝错误类型，空串保留自动发现语义。
+    if not isinstance(cfg["agy"], dict):
+        raise ValueError("agy 必须为对象")
+    cfg["agy"] = dict(DEFAULTS["agy"], **cfg["agy"])
+    if not isinstance(cfg["agy"]["path"], str):
+        raise ValueError("agy.path 必须为文字")
+    if cfg["agy"]["path"]:
+        cfg["agy"]["path"] = _path(cfg["agy"]["path"], "agy.path")
     if not isinstance(cfg["providers"], dict):
         raise ValueError("providers 必须为对象")
     for provider, fields in list(cfg["providers"].items()):
@@ -127,7 +216,7 @@ def _normalize(given, warn_legacy=True):
                "backup_dir": work / "台账/备份", "archive_dir": work / "台账/归档",
                "framework_dir": work / "框架", "development_dir": work / "框架-开发"}
     # 旧目录若通过链接指向根外，也不能借派生路径绕过统一布局。
-    if any(not path.resolve().is_relative_to(work) for path in derived.values()):
+    if any(not check_local_path(path).resolve().is_relative_to(work) for path in derived.values()):
         raise ValueError("数据路径不能通过符号链接移到根目录外")
     cfg.update({name: str(path) for name, path in derived.items()})
     cfg["opencode_config"] = _path(cfg.get("opencode_config", str(
@@ -162,7 +251,7 @@ def ensure_layout():
 
 
 def _write(cfg, exclusive=False):
-    """同目录临时文件落盘后原子发布；初始化用硬链接保证不覆盖并发创建。"""
+    """同目录临时文件落盘后原子发布；初始化不覆盖并发创建的配置。"""
     # 保存公共读取结果时剔除派生路径，避免把旧字段重新写进配置。
     if not isinstance(cfg, dict):
         raise ValueError("配置必须为 JSON 对象")
@@ -177,12 +266,14 @@ def _write(cfg, exclusive=False):
     fd, temporary = tempfile.mkstemp(prefix=".config-", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
+            # Windows 按所在目录继承 NTFS ACL，不能把只读位当成 POSIX 权限。
+            if os.name != "nt":
+                os.fchmod(stream.fileno(), 0o600)
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         if exclusive:
-            os.link(temporary, path)
+            publish_new(temporary, path)
         else:
             os.replace(temporary, path)
     finally:
@@ -191,7 +282,7 @@ def _write(cfg, exclusive=False):
 
 
 def save(cfg):
-    """整份保存传入配置，0600 权限；校验失败不影响旧文件。"""
+    """整份保存传入配置，POSIX 使用 0600；校验失败不影响旧文件。"""
     _write(cfg)
 
 

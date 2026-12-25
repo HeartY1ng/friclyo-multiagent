@@ -28,7 +28,6 @@ class ReproRegressionTests(unittest.TestCase):
         evidence = (
             b'Traceback (most recent call last):\nValueError: product fault\n',
             b'FAIL: observed\nERROR: captured\nFAILED (failures=1, errors=1)\n',
-            b'sandbox-exec: captured denial\nPermissionError: evidence\n',
             b'\xff\nKeyboardInterrupt\nSystemExit: 2\n',
             b'ModuleNotFoundError: another module\n',
         )

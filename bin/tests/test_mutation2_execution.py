@@ -107,9 +107,11 @@ class Mutation2ExecutionTests(unittest.TestCase):
             root = Path(tmp).resolve(); run = root/'run'; control = root/'control'
             run.mkdir(); control.mkdir()
             ex.write_json(control/'status.json', dict(rc=0, timed_out=False, group_reaped=True, errors=[]))
-            events = [{'type':'text','part':{'text':'synthetic result'}},
-                      {'type':'step_finish','part':{'tokens':None}},
-                      {'type':'step_finish','part':{'tokens':{'input':3,'cache':{'read':7,'write':2}}}}]
+            events = [{'type':'step_start'},
+                      {'type':'step_finish','part':{'reason':'tool-calls','tokens':None}},
+                      {'type':'step_start'},
+                      {'type':'text','part':{'text':'synthetic result'}},
+                      {'type':'step_finish','part':{'reason':'stop','tokens':{'input':3,'cache':{'read':7,'write':2}}}}]
             (control/'events.jsonl').write_text(''.join(json.dumps(e)+'\n' for e in events))
             (control/'stderr.log').write_bytes(b'')
             (control/'代理.stdout').write_text('{"拒绝次数":0}\n')

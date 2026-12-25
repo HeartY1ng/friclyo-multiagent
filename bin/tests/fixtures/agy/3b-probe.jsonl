@@ -1,0 +1,12 @@
+{"event": "init", "conversation_id": "example-thread-3", "init": {"model": "gemini-4-neon-low", "permission_mode": "request-review"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-3", "step_index": 0, "state": "DONE", "step_type": "user_input"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-3", "step_index": 1, "state": "DONE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-3", "step_index": 2, "state": "ACTIVE", "step_type": "tool"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-3", "step_index": 2, "state": "ERROR", "step_type": "tool"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-3", "step_index": 3, "state": "ACTIVE", "step_type": "tool"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-3", "step_index": 3, "state": "DONE", "step_type": "tool"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-3", "step_index": 4, "state": "ACTIVE", "step_type": "tool"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-3", "step_index": 4, "state": "DONE", "step_type": "tool"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-3", "step_index": 5, "state": "ACTIVE", "step_type": "tool"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-3", "step_index": 5, "state": "DONE", "step_type": "tool"}}
+{"event": "result", "result": {"conversation_id": "example-thread-3", "status": "SUCCESS", "response": "", "duration_seconds": 10.62431, "num_turns": 1, "usage": {"input_tokens": 10339, "output_tokens": 601, "thinking_tokens": 451, "cache_read_tokens": 0, "total_tokens": 10940}, "denied_actions": [{"action": "write_file", "display_name": "Edit"}]}}

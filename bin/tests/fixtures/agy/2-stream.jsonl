@@ -1,0 +1,5 @@
+{"event": "init", "conversation_id": "example-thread-1", "init": {"model": "gemini-4-neon-low", "permission_mode": "request-review"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-1", "step_index": 0, "state": "DONE", "step_type": "user_input"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-1", "step_index": 1, "state": "ACTIVE", "step_type": "agent_response"}}
+{"event": "step_update", "step_update": {"conversation_id": "example-thread-1", "step_index": 1, "state": "DONE", "step_type": "agent_response"}}
+{"event": "result", "result": {"conversation_id": "example-thread-1", "status": "SUCCESS", "response": "示例回答 1\n", "duration_seconds": 3.5071820000000002, "num_turns": 1, "usage": {"input_tokens": 10372, "output_tokens": 26, "thinking_tokens": 24, "cache_read_tokens": 0, "total_tokens": 10398}}}

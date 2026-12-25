@@ -14,16 +14,52 @@ import time
 import subprocess
 import tempfile
 from . import config, keys
-from .worker import read_jsonc, worker_environment
+from .worker import read_jsonc, worker_environment, agy_environment
+
+# agy 的固定 effort 集合独立于模型清单；清单不可读时也能拒绝坏档位。
+AGY_LEVELS = ("", "low", "medium", "high", "xhigh", "max")
+
+
+def agy_path(cfg=None):
+    """统一定位实际 CLI，不读取登录文件；显式路径错误时不悄悄切换版本。"""
+    cfg = config.load() if cfg is None else cfg
+    explicit = cfg.get("agy", {}).get("path", "")
+    path = explicit or shutil.which("agy") or str(Path.home() / ".gemini/bin/agy")
+    path = str(Path(path).expanduser())
+    return path if Path(path).is_file() and os.access(path, os.X_OK) else None
+
+
+def agy_catalog(cfg=None):
+    """只接受 slug 与显示名的 TAB 行；提示行不当模型，Claude 也正常列出。"""
+    path = agy_path(cfg)
+    if not path:
+        raise ValueError("未安装 agy 或 agy.path 不可执行")
+    result = subprocess.run([path, "models"], capture_output=True, text=True,
+                            encoding="utf-8", timeout=20, env=agy_environment())
+    if result.returncode:
+        raise ValueError("agy 模型清单查询失败")
+    rows = {}
+    for line in result.stdout.splitlines():
+        slug, separator, title = line.partition("\t")
+        if separator and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]*", slug) and title.strip():
+            rows[slug] = list(AGY_LEVELS)
+    if not rows:
+        raise ValueError("agy 模型清单为空或格式未知")
+    return rows
 
 
 def cli_version(worker):
     """版本来自实际 CLI，不能使用 App 写入的缓存版本。查询失败不复用旧结论。"""
-    if worker not in ("codex", "opencode"):
+    if worker not in ("codex", "opencode", "agy"):
         raise ValueError("未知工人")
     try:
-        result = subprocess.run([worker, "--version"], capture_output=True, text=True, encoding='utf-8', timeout=10,
-                                env=worker_environment() if worker == "opencode" else None)
+        # agy 与派活使用同一路径和清理后的环境，其他工人调用不变。
+        executable = agy_path() if worker == "agy" else worker
+        if not executable:
+            return "unknown"
+        result = subprocess.run([executable, "--version"], capture_output=True, text=True, encoding='utf-8', timeout=10,
+                                env=worker_environment() if worker == "opencode" else
+                                    (agy_environment() if worker == "agy" else None))
         lines = result.stdout.strip().splitlines()
         if result.returncode == 0 and lines:
             return lines[0].split()[-1]
@@ -221,8 +257,8 @@ def records():
 
 
 def record(worker, model, version, status, reason):
-    """每个 (工人, 模型, CLI 版本) 保存最新结论，旧版本留作证据。"""
-    if worker not in ("codex", "opencode") or status not in ("ok", "unusable"):
+    """三种工人按 (工人, 模型, CLI 版本) 保存最新结论，旧版本留作证据。"""
+    if worker not in ("codex", "opencode", "agy") or status not in ("ok", "unusable"):
         raise ValueError("模型可用性结论无效")
     if any(not isinstance(v, str) or not v for v in (model, version, reason)):
         raise ValueError("模型可用性字段无效")
@@ -299,6 +335,9 @@ def unsupported_reason(captured, evidence='宿主捕获事件'):
 
 def observe(worker, model, version, directory, succeeded=False, *, captured=None):
     """旧调用只查询本轮宿主观察；不以外部 succeeded/工人回执更新可用性。"""
+    # 观察记录只接受框架支持的工人，避免错误名字写入控制树。
+    if worker not in ('codex', 'opencode', 'agy'):
+        raise ValueError('未知工人')
     from .execution import capture_directory, safe_read, write_json
     try:
         private = capture_directory(worker, directory)
@@ -391,6 +430,14 @@ def discover(include_unusable=False):
                 if provider not in available:
                     available[provider] = keys.key_source(provider)['kind'] in ('keychain', 'env_file')
                 found.append(dict(candidate, key_ok=available[provider]))
+    # 只有实际安装时才发现 agy；查询失败仅提醒，不影响现有两家候选。
+    if agy_path(cfg):
+        try:
+            found.extend({"worker": "agy", "model": model, "levels": levels,
+                          "provider": None, "key_ok": True, "source": "agy_models"}
+                         for model, levels in agy_catalog(cfg).items())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            print("agy 候选不可用：模型清单查询失败", file=sys.stderr)
     return rank(found, include_unusable=include_unusable)
 
 
@@ -403,4 +450,7 @@ def dispatch_catalog(worker, cfg):
         # 与现有 discover 共用工人模型白名单、显式变体和 disabled 规则。
         return {row['model']: row['levels'] for row in
                 _opencode_candidates(read_jsonc(cfg['opencode_config']), cfg['providers'])}
+    # agy 不按厂商前缀过滤；账号列出的 Claude 模型同样有效。
+    if worker == 'agy':
+        return agy_catalog(cfg)
     raise ValueError('未知工人')

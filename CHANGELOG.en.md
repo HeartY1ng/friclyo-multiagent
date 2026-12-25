@@ -4,6 +4,13 @@
 
 Versions follow `major.minor.patch`. During `0.x`, commands and file formats may still change; incompatibilities are listed under "Upgrade notes".
 
+## v0.4.0
+
+- **Native Windows entry point**. Use Python 3.11+ and `aw.cmd` for ledger, cards, handoff, local serial dispatch and a foreground board. External CLI worker sandboxes and background services remain macOS-only.
+- **Local text workers**. Double-click `check-local.cmd` or `check-local.command` to list models. Opt into a test reply with `--live`. Connect an existing Ollama, LM Studio or llama.cpp compatible server. Keep round results, receipts and reported token counts.
+- **Chart board and handoff**. Inspect projects, tasks and per-round model usage. Historical totals require an optional local snapshot. Use `aw handoff --json` for a read-only transfer. macOS retains `/classic`.
+- **macOS reliability**. Added explicit agy dispatch, classic board controls, proxy and timeout handling, and offline regression tests. The agy sandbox cannot reliably prevent local file reads.
+
 ## v0.3.1 (2026-11-02)
 
 - Renamed the project to **friclyo-multiagent** (formerly frclyo-multiagent). The GitHub repository is now `https://github.com/HeartY1ng/friclyo-multiagent`; the old URL redirects. For an existing clone, run `git remote set-url origin https://github.com/HeartY1ng/friclyo-multiagent.git`.

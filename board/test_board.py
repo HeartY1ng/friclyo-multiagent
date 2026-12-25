@@ -650,7 +650,16 @@ console.log('round HTML regression passed');
             th.start()
         try:
             base = "http://127.0.0.1:%d" % self.b.PORT
-            with open_http(base + "/") as r:
+            # 逐字核对两条首页路径，只允许替换图表取数地址，避免误把经典版当成首页。
+            with open(os.path.join(HERE, "taskboard", "index.html"), "rb") as source:
+                chart = source.read()
+            self.assertEqual(chart.count(b"fetch('/api/state'"), 1)
+            expected = chart.replace(b"fetch('/api/state'", b"fetch('/api/taskboard/state'", 1)
+            for path in ("/", "/index.html"):
+                with open_http(base + path) as r:
+                    self.assertEqual(r.read(), expected)
+            # 经典页仍须展示原工作看板，旧数据与安全断言继续走原接口。
+            with open_http(base + "/classic") as r:
                 self.assertIn("工作看板", r.read().decode("utf-8"))
             with open_http(base + "/api/state") as r:
                 self.assertIn("要你处理", json.loads(r.read().decode("utf-8")))
@@ -844,12 +853,11 @@ console.log('round HTML regression passed');
         self.b.refresh_health("audit")
         self.assertEqual(self.b.HEALTH["日审"]["问题"], [])
         self.assertEqual(len(self.b.HEALTH["日审"]["提醒"]), 1)
-        rows = [x for x in self.b.build_state()["要你处理"] if x["键"].startswith("audit-")]
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["级别"], "gray")
-        self.assertEqual(rows[0]["事情"], "回执例外已说明")
-        self.assertIn("宿主已验收", rows[0]["细节"])
-        self.assertNotIn("待你决定", rows[0]["事情"])
+        state = self.b.build_state()
+        rows = [x for x in state["要你处理"] if x["键"].startswith("audit-")]
+        self.assertEqual(rows, [])
+        self.assertEqual(len(state["健康"]["日审"]["已豁免"]), 1)
+        self.assertIn("宿主已验收", state["健康"]["日审"]["已豁免"][0])
 
     # ---------- 8. 健康条：启动真实的假 stdio 进程验证协议、超时和回收 ----------
     def fake_app_server(self, mode="ok"):
@@ -1088,8 +1096,8 @@ time.sleep(30)
             self.assertTrue(log.called)
 
     def test_health_interval_is_sixty_seconds_for_both_channels(self):
-        # 虚拟单调时钟检查两通道真实调度循环，测试无需等待一分钟。
-        for kind in ("codex", "balances", "audit"):
+        # 虚拟时钟覆盖新增 agy 通道，验证查询频率与 Codex 一致。
+        for kind in ("codex", "agy", "balances", "audit"):
             monitor = self.b.HealthMonitor()
             clock, calls, waits = [0.0], [], []
             class Timer:
@@ -1099,7 +1107,7 @@ time.sleep(30)
                 def clear(self):
                     pass
             monitor.events[kind] = Timer()
-            def refresh(channel):
+            def refresh(channel, stop_event):
                 calls.append((channel, clock[0]))
                 if len(calls) == 3:
                     monitor.stop_event.set()
@@ -1113,9 +1121,10 @@ time.sleep(30)
     def test_new_receipts_wake_correct_channel_immediately(self):
         # 使用真实目录和真实等待线程；新回执出现后无需等 60 秒，也无需请求网页。
         monitor = self.b.HealthMonitor()
-        counts = {"codex": 0, "balances": 0, "audit": 0}
+        # 新增的 agy 会在启动时检查一次，其他工人回执不应唤醒它。
+        counts = {"codex": 0, "agy": 0, "balances": 0, "audit": 0}
         notified = {kind: threading.Event() for kind in counts}
-        def refresh(kind):
+        def refresh(kind, stop_event):
             counts[kind] += 1
             notified[kind].set()
         with patch.object(self.b, "CHECK_BALANCE", True), patch.object(self.b, "refresh_health", side_effect=refresh):
@@ -1139,7 +1148,7 @@ time.sleep(30)
                     notified[channel].clear()
                     monitor.poll_receipts()
                     self.assertEqual(counts[channel], 2)
-                self.assertEqual(counts, {"codex": 2, "balances": 2, "audit": 1})
+                self.assertEqual(counts, {"codex": 2, "agy": 1, "balances": 2, "audit": 1})
             finally:
                 monitor.stop()
                 shutil.rmtree(os.path.join(self.deliver, "CX-20991231-99"), ignore_errors=True)
@@ -1147,7 +1156,7 @@ time.sleep(30)
     def test_receipt_during_query_is_not_lost(self):
         monitor = self.b.HealthMonitor()
         calls = []
-        def refresh(kind):
+        def refresh(kind, stop_event):
             calls.append(kind)
             if len(calls) == 1:
                 monitor.events[kind].set()
@@ -1494,6 +1503,13 @@ from scale_support import board, generate, emit, measure, deep_size, Reads, hand
 
 
 class RoundAndCacheRegression(unittest.TestCase):
+    def test_deep_record_guard_ignores_strings_and_adjacent_lists(self):
+        with board_fixture() as (b, _):
+            row = {'flat': [[] for _ in range(1500)], 'text': ('"\\[' * 1500)}
+            self.assertEqual(b.record_json(json.dumps(row)), row)
+            with self.assertRaises(RecursionError):
+                b.record_json('[' * 1001 + '0' + ']' * 1001)
+
     def test_b96_deep_event_keeps_http_and_following_events(self):
         """深层事件后面的费用、时间线都要保留；首页和详情返回 200 并记坏行位置。"""
         with board_fixture() as (b, base):
